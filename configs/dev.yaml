@@ -1,0 +1,17 @@
+# 开发环境：本地已装好 MySQL / Neo4j / Redis，所以默认把持久化打开，方便边写边看数据。
+# 文献检索也已开启——索引要先用 `python -m app.ingest` 建一次。
+features:
+  persistence: true
+  # 重复问题缓存。本机 Redis 开了认证，要在 .env 里配 REDIS_PASSWORD 才会真正命中；
+  # 没配也照常问答，只是缓存不生效（连接失败后 30 秒内不再重试，不刷日志）。
+  cache: true
+  rag: true
+
+# 开发机走内网镜像下载慢（实测约 550KB/s），bge-m3 那 2.27G 要一小时以上，
+# 先用中文小模型把链路跑通。权重已放在 models/ 下，改这一行即可换模型
+# （换完要重新 `python -m app.ingest`，维度不同索引不兼容）。
+rag:
+  embedding_model: models/bge-small-zh-v1.5
+
+logging:
+  level: DEBUG

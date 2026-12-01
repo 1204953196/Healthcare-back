@@ -1,0 +1,69 @@
+"""回答依据（Evidence）——值对象。
+
+需求 8.6.3 / 14.8 要求：回答必须能说清依据，并且能追溯来源。
+所以每一段依据都要记：从哪来、依据是什么、一句话摘要。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+
+class EvidenceKind(str, Enum):
+    GRAPH = "知识图谱"
+    LITERATURE = "医学文献"
+    RULE = "业务规则"
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """一条可展示给咨询人员的依据。"""
+
+    kind: EvidenceKind
+    title: str  # 依据的名字，例如「高血压 —表现为→ 头晕」
+    summary: str = ""  # 一句话说明，避免把大段原文塞进响应
+    source: str = ""  # 来源标识，例如图谱库名、文献标题
+
+    def to_display(self) -> str:
+        """拼成给人看的一行字。"""
+        if self.summary:
+            return f"{self.title}（{self.summary}）"
+        return self.title
+
+
+@dataclass(frozen=True)
+class EvidenceBundle:
+    """一组依据，附带「够不够用」的判断结果。"""
+
+    items: list[Evidence] = field(default_factory=list)
+
+    # 知识库里真正命中的总条数。查询通常会截断（比如皮肤科挂着六百多个疾病，
+    # 一次全倒出来没法看），所以「给了几条」和「一共有几条」必须分开记，
+    # 否则回答里那句「另有 N 项未列出」就会算错。
+    total: int | None = None
+
+    def __bool__(self) -> bool:
+        return bool(self.items)
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def add(self, evidence: Evidence) -> "EvidenceBundle":
+        """返回新实例，保持不可变。"""
+        return EvidenceBundle(items=[*self.items, evidence], total=self.total)
+
+    def extend(self, others: list[Evidence]) -> "EvidenceBundle":
+        return EvidenceBundle(items=[*self.items, *others], total=self.total)
+
+    def with_total(self, total: int) -> "EvidenceBundle":
+        return EvidenceBundle(items=self.items, total=total)
+
+    @property
+    def count(self) -> int:
+        return len(self.items)
+
+    @property
+    def known_total(self) -> int:
+        """展示时用的总数：没记就按现有条数算。"""
+        return self.total if self.total is not None else len(self.items)

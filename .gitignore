@@ -1,0 +1,18 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# --- 敏感配置：真实密码与密钥不进版本库 ---
+.env
+
+# --- 运行期产物 ---
+*.db
+*.log
+.pytest_cache/
+storage/
+
+# --- 本地模型权重（models/ 下是本机下载的向量模型，别进版本库）---
+models/

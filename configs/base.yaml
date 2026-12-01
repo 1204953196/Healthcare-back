@@ -1,0 +1,60 @@
+# 所有环境共享的基础配置。
+# 约定：密码、密钥一律不写在这里，通过环境变量提供（见 .env.example）。
+
+app:
+  name: 杏林大健康 AI 问答系统
+  version: 0.1.0
+  api_prefix: /v1
+
+server:
+  host: 127.0.0.1
+  port: 8000
+
+logging:
+  level: INFO
+
+# 可插拔能力的开关。关掉之后系统仍能正常问答，只是少了某项增强。
+features:
+  persistence: false   # 问答记录写入 MySQL
+  cache: false         # 重复问题走 Redis 缓存
+  rag: false           # 接入医学文献向量检索
+
+neo4j:
+  uri: bolt://127.0.0.1:7687
+  user: neo4j
+  database: ai0923
+
+mysql:
+  host: 127.0.0.1
+  port: 3306
+  user: root
+  database: healthcare
+
+redis:
+  host: 127.0.0.1
+  port: 6379
+  db: 0
+  ttl_seconds: 300
+
+rag:
+  embedding_model: BAAI/bge-m3
+  milvus_uri: ./milvus_literature.db
+  collection: medical_literature
+  top_k: 4
+  # 相似度下限。中文文本的余弦相似度普遍偏高（实测无关片段也能到 0.45），
+  # 所以这个值只能靠实测调：语料换了、模型换了都要重新标定。
+  # 调低 → 多给凑数片段；调高 → 该给的也挡掉。
+  min_score: 0.55
+  # 凑数的下限：比最高分低出这个幅度的片段直接丢掉，避免用低分结果填满条数
+  score_margin: 0.10
+  # 图谱 + 文献混合作答时的门槛，比 min_score 更严。
+  # 理由：混合作答是「锦上添花」，图谱已经答了主要部分；
+  # 文献只要不够贴题，就该干脆不加，而不是给一条勉强沾边的内容当补充
+  mixed_min_score: 0.60
+  # 混合作答时最多引几段文献。混合作答里文献只是「补充参考」，
+  # 不该占掉回答的大半篇幅
+  mixed_limit: 2
+
+llm:
+  base_url: https://api.deepseek.com
+  model: deepseek-chat

@@ -1,0 +1,75 @@
+"""应用入口。
+
+启动：$env:PYTHONPATH = "src"; python -m uvicorn app.main:app --reload
+"""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app.bootstrap import build_container
+from app.config import Settings, get_settings
+from app.contexts.consultation.interfaces.http.error_handlers import register_error_handlers
+from app.contexts.consultation.interfaces.http.routes_health import router as health_router
+from app.contexts.consultation.interfaces.http.routes_qa import router as qa_router
+from app.contexts.consultation.interfaces.http.routes_records import router as records_router
+from app.shared.logging import setup_logging
+
+logger = logging.getLogger(__name__)
+
+DESCRIPTION = """杏林大健康 AI 问答系统后端。
+
+面向大健康企业内部咨询人员：提交自然语言问题，获取带依据参考的回答，
+审核后对外回复。系统定位为信息咨询工具，不构成诊断或处方。
+"""
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """组装应用。
+
+    接收 settings 参数是为了让测试可以塞一份自定义配置进来，
+    不必去读真实的 .env。
+    """
+    settings = settings or get_settings()
+    setup_logging(settings.log_level)
+    container = build_container(settings)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        logger.info(
+            "%s v%s 已启动 | 环境=%s | 持久化=%s 缓存=%s 文献=%s",
+            settings.app.name,
+            settings.app.version,
+            settings.env,
+            settings.features.persistence,
+            settings.features.cache,
+            settings.features.rag,
+        )
+        yield
+        container.close()
+        logger.info("外部连接已释放，服务退出")
+
+    app = FastAPI(
+        title=settings.app.name,
+        version=settings.app.version,
+        description=DESCRIPTION,
+        lifespan=lifespan,
+        docs_url="/docs",
+        openapi_url="/openapi.json",
+    )
+
+    # 容器挂在 app.state 上，路由通过 request.app.state.container 取用
+    app.state.container = container
+
+    register_error_handlers(app)
+    app.include_router(health_router)
+    app.include_router(qa_router, prefix=settings.app.api_prefix)
+    app.include_router(records_router, prefix=settings.app.api_prefix)
+
+    return app
+
+
+app = create_app()
