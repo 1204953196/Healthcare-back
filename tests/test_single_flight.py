@@ -15,6 +15,7 @@ import time
 import pytest
 
 from app.contexts.consultation.application.ask_question import AskQuestion
+from app.contexts.consultation.application.rag_pipeline import RagPipeline
 from app.contexts.consultation.application.single_flight import SingleFlight
 from app.contexts.consultation.domain.model.entity_dictionary import EntityDictionary
 from app.contexts.consultation.domain.model.evidence import Evidence, EvidenceBundle, EvidenceKind
@@ -60,9 +61,11 @@ class SlowKnowledge:
 def _use_case(knowledge: SlowKnowledge, **kwargs) -> tuple[AskQuestion, InMemoryAnswerRepository]:
     repository = InMemoryAnswerRepository()
     use_case = AskQuestion(
-        classifier=QuestionClassifier(FakeDictionaryPort()),
-        knowledge=knowledge,
-        composer=AnswerComposer(),
+        pipeline=RagPipeline(
+            classifier=QuestionClassifier(FakeDictionaryPort()),
+            knowledge=knowledge,
+            composer=AnswerComposer(),
+        ),
         repository=repository,
         **kwargs,
     )

@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import logging
 
-from app.contexts.consultation.domain.model.entity_dictionary import EntityDictionary
+from app.contexts.consultation.domain.model.entity_dictionary import (
+    MIN_NAME_LENGTH,
+    EntityDictionary,
+)
 from app.contexts.consultation.domain.model.qa_type import HealthObject
 from app.contexts.consultation.infrastructure.neo4j_client import Neo4jClient
 
 logger = logging.getLogger(__name__)
 
-# 图谱里的标签 → 领域对象。厂商（Producer）暂不加载，原因见 question_classifier
+# 图谱里的标签 → 领域对象（主语词典）。厂商（Producer）不在此列：
+# 厂商只作为「某药有哪些厂家」的答案出现，不作问答主语，所以不加载进主语词典——
+# 否则「北京京丰卡托普利片」这类拼名会被误认成主语。见 question_classifier 的 DRUG_TO_PRODUCER。
 LABELS: dict[str, HealthObject] = {
     "Disease": HealthObject.DISEASE,
     "Symptom": HealthObject.SYMPTOM,
@@ -23,6 +28,50 @@ LABELS: dict[str, HealthObject] = {
     "Check": HealthObject.CHECK,
     "Department": HealthObject.DEPARTMENT,
 }
+
+# 药品名带剂型，用户口语只说主成分（「阿莫西林」而不是「阿莫西林胶囊」）。
+# 长剂型必须排在前面：先剥「分散片」再考虑「片」，反过来只剩「阿莫西林分散」。
+# 食品不做同样处理——图谱里食品是菜名（「柠檬鹌鹑」），把「柠檬」映射过去
+# 等于换了一道菜在答，宁可当作未识别。
+DOSE_FORMS: tuple[str, ...] = (
+    "干混悬剂",
+    "混悬液",
+    "分散片",
+    "缓释片",
+    "控释片",
+    "肠溶片",
+    "咀嚼片",
+    "泡腾片",
+    "缓释胶囊",
+    "软胶囊",
+    "口服液",
+    "口服溶液",
+    "注射液",
+    "注射剂",
+    "粉针剂",
+    "气雾剂",
+    "喷雾剂",
+    "滴眼液",
+    "滴鼻液",
+    "乳膏",
+    "软膏",
+    "凝胶",
+    "糖浆",
+    "颗粒",
+    "胶囊",
+    "滴丸",
+    "合剂",
+    "洗剂",
+    "栓剂",
+    "贴剂",
+    "片",
+    "丸",
+    "散",
+    "栓",
+    "酊",
+)
+
+ALIAS_LABELS: frozenset[str] = frozenset({"Drug"})
 
 # 科室标签里混了几类不能当主语的名字，加载时剔除：
 #     泛称   内科 / 外科 / 儿科——图谱里几乎没往上挂疾病（0~4 个），认出来也答不了
@@ -44,15 +93,26 @@ class Neo4jEntityDictionary:
             return self._cached
 
         names_by_object: dict[HealthObject, tuple[str, ...]] = {}
+        aliases_by_object: dict[HealthObject, dict[str, str]] = {}
         for label, object_type in LABELS.items():
             exclude = EXCLUDED_DEPARTMENTS if object_type is HealthObject.DEPARTMENT else frozenset()
-            names_by_object[object_type] = self._load_label(label, exclude)
+            names = self._load_label(label, exclude)
+            names_by_object[object_type] = names
+            if label in ALIAS_LABELS:
+                aliases = _dose_form_aliases(names)
+                if aliases:
+                    aliases_by_object[object_type] = aliases
 
-        self._cached = EntityDictionary(names_by_object=names_by_object)
+        self._cached = EntityDictionary(
+            names_by_object=names_by_object,
+            aliases_by_object=aliases_by_object,
+        )
         logger.info(
-            "实体词典已加载：%s 个名称（科室已剔除 %s 个不宜作主语的名称）",
+            "实体词典已加载：%s 个名称（科室已剔除 %s 个不宜作主语的名称，"
+            "药品另有 %s 个剂型简称）",
             self._cached.size,
             len(EXCLUDED_DEPARTMENTS),
+            sum(len(items) for items in aliases_by_object.values()),
         )
         return self._cached
 
@@ -67,3 +127,29 @@ class Neo4jEntityDictionary:
             f"MATCH (n:{label}) WHERE n.name IS NOT NULL RETURN n.name AS name",
         )
         return tuple(row["name"] for row in rows if row.get("name") and row["name"] not in exclude)
+
+
+def _strip_dose_form(name: str) -> str | None:
+    """去掉剂型后缀。剩不到两个字就当作剥不出来（「片」这种药名本身）。"""
+    for form in DOSE_FORMS:
+        if name.endswith(form) and len(name) - len(form) >= MIN_NAME_LENGTH:
+            return name[: -len(form)]
+    return None
+
+
+def _dose_form_aliases(names: tuple[str, ...]) -> dict[str, str]:
+    """生成「主成分 → 剂型名」的简称表。
+
+    同一个主成分往往有多个剂型（阿莫西林胶囊 / 颗粒 / 分散片），简称只能指向
+    其中一条，取名字最短的那个作代表：它最接近通用名，也不是某个复方制剂。
+    """
+    known = set(names)
+    aliases: dict[str, str] = {}
+    for name in names:
+        alias = _strip_dose_form(name)
+        if alias is None or alias in known:
+            continue  # 剥完还是图谱里已有的名字，说明本来就是全名，不用再映射
+        current = aliases.get(alias)
+        if current is None or (len(name), name) < (len(current), current):
+            aliases[alias] = name
+    return aliases

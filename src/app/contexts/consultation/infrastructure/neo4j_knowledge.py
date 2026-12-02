@@ -62,6 +62,11 @@ INCOMING_RELATIONS: dict[QaType, tuple[str, str]] = {
     QaType.DEPARTMENT_TO_DISEASE: ("belongs_to", "Department"),
 }
 
+# 药品 → 厂商：以 Drug 为起点的新查询形状（既不是疾病属性，也不是疾病的出入边）。
+# 关系名以数据侧最终建成的为准（README 建议 produced_by）；若换名，只改这两个常量。
+DRUG_PRODUCER_RELATION = "produced_by"
+DRUG_PRODUCER_TARGET = "Producer"
+
 # 属性名 → 给咨询人员看的字段名
 FIELD_LABELS: dict[str, str] = {
     "desc": "疾病描述",
@@ -108,6 +113,8 @@ class Neo4jKnowledge:
         if qa_type in INCOMING_RELATIONS:
             relation, source = INCOMING_RELATIONS[qa_type]
             return self._query_incoming(name, relation, source)
+        if qa_type is QaType.DRUG_TO_PRODUCER:
+            return self._query_drug_producer(name)
 
         logger.debug("暂不支持的问答类型：%s", qa_type)
         return EvidenceBundle()
@@ -153,21 +160,39 @@ class Neo4jKnowledge:
             collect_field="d.name",
         )
 
+    def _query_drug_producer(self, drug_name: str) -> EvidenceBundle:
+        """「阿苯达唑胶囊有哪些牌子」——从药品出发，要的是厂商名。"""
+        return self._collect(
+            f"MATCH (g:Drug {{name: $name}})-[:{DRUG_PRODUCER_RELATION}]->(t:{DRUG_PRODUCER_TARGET})",
+            drug_name,
+            DRUG_PRODUCER_RELATION,
+            collect_field="t.name",
+            source_var="g",
+        )
+
     # ------------------------------------------------------------------ 工具
     def _collect(
-        self, match_clause: str, name: str, relation_label: str, collect_field: str
+        self,
+        match_clause: str,
+        name: str,
+        relation_label: str,
+        collect_field: str,
+        *,
+        source_var: str = "d",
     ) -> EvidenceBundle:
         """两个方向共用的一段：先收集去重后的名字，再切前 LIMIT 条。
 
         collect_field 是「答案取自哪个节点」——出边取目标、入边取疾病，
         这个参数搞错会答成主语自己，所以宁可显式写出来也不猜。
+        source_var 是「起点节点的变量名」——疾病类查询用 d，药品→厂商用 g，
+        WHERE 里的非空校验要跟着它走，否则会引用到不存在的变量。
 
         一次查询同时拿回「切出来的前几条」和「一共有多少条」，
         这样回答里的「另有 N 项未列出」才是真的，不用再跑第二趟。
         """
         row = self._client.single(
             f"{match_clause} "
-            f"WHERE d.name IS NOT NULL AND t.name IS NOT NULL "
+            f"WHERE {source_var}.name IS NOT NULL AND t.name IS NOT NULL "
             f"WITH collect(DISTINCT {collect_field}) AS names "
             f"RETURN names[0..{LIMIT}] AS names, size(names) AS total",
             {"name": name},

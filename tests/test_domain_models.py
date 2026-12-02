@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import pytest
 
-from app.contexts.consultation.domain.model.answer import Answer, AnswerStatus, Reliability, ReviewStatus
+from app.contexts.consultation.domain.model.answer import Answer, AnswerStatus, Reliability
 from app.contexts.consultation.domain.model.question import MAX_LENGTH, Question
-from app.shared.errors import InvalidQuestionError, ReviewConflictError
+from app.shared.errors import InvalidQuestionError
 
 
 # --------------------------------------------------------------------- 问题
@@ -38,29 +38,10 @@ def _answer() -> Answer:
     )
 
 
-def test_approve_sets_review_fields():
+def test_new_answer_has_no_review_state():
     answer = _answer()
-    answer.approve(reviewer="张医生", final_reply="建议先监测血压。")
-
-    assert answer.review_status is ReviewStatus.APPROVED
-    assert answer.final_reply == "建议先监测血压。"
-    assert answer.reviewer == "张医生"
-    assert answer.reviewed_at is not None
-
-
-def test_approve_without_reply_falls_back_to_system_answer():
-    answer = _answer()
-    answer.approve(reviewer="张医生", final_reply="  ")
-
-    assert answer.final_reply == answer.content
-
-
-def test_cannot_review_twice():
-    answer = _answer()
-    answer.approve(reviewer="张医生", final_reply="已确认")
-
-    with pytest.raises(ReviewConflictError):
-        answer.reject(reviewer="李医生", reason="不对")
+    assert not hasattr(answer, "review_status")
+    assert not hasattr(answer, "approve")
 
 
 def test_needs_human_check_for_insufficient_answer():

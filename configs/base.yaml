@@ -11,18 +11,18 @@ server:
   port: 8000
 
 logging:
-  level: INFO
+  level: DEBUG
 
 # 可插拔能力的开关。关掉之后系统仍能正常问答，只是少了某项增强。
 features:
-  persistence: false   # 问答记录写入 MySQL
-  cache: false         # 重复问题走 Redis 缓存
-  rag: false           # 接入医学文献向量检索
+  persistence: true    # 问答记录 / 会话写入 MySQL（关则存进程内存）
+  cache: true          # 重复问题走「进程内」缓存，不再依赖 Redis
+  rag: true            # 接入医学文献混合检索
 
 neo4j:
   uri: bolt://127.0.0.1:7687
   user: neo4j
-  database: ai0923
+  database: health
 
 mysql:
   host: 127.0.0.1
@@ -30,16 +30,30 @@ mysql:
   user: root
   database: healthcare
 
-redis:
-  host: 127.0.0.1
-  port: 6379
-  db: 0
+# 进程内重复问题缓存（替代原 Redis 缓存）：只存计算产出，不存会话状态。
+# 会话由 ConversationRepository 管理，重启后由 MySQL 恢复。
+cache:
   ttl_seconds: 300
+  max_entries: 512
 
 rag:
-  embedding_model: BAAI/bge-m3
+  # 本地权重（开发机下载 bge-m3 太慢，先用中文小模型跑通链路）。
+  # 换模型要重新 `python -m app.ingest`，维度不同索引不兼容。
+  embedding_model: models/bge-small-zh-v1.5
   milvus_uri: ./milvus_literature.db
   collection: medical_literature
+  # 索引清单：记录模型、切片参数、文档集合与版本指纹。
+  # 换索引后缓存会自动失效，靠的就是这里存下的 version
+  manifest_path: ./milvus_manifest.json
+
+  # —— 建库 ——
+  # 切片参数。改动后必须重新 `python -m app.ingest`，否则清单版本与实际向量不一致
+  chunk_size: 400
+  chunk_overlap: 80
+
+  # —— 召回 ——
+  # 先多召回一些候选，过完门槛再截到 top_k
+  candidates: 12
   top_k: 4
   # 相似度下限。中文文本的余弦相似度普遍偏高（实测无关片段也能到 0.45），
   # 所以这个值只能靠实测调：语料换了、模型换了都要重新标定。
@@ -47,6 +61,50 @@ rag:
   min_score: 0.55
   # 凑数的下限：比最高分低出这个幅度的片段直接丢掉，避免用低分结果填满条数
   score_margin: 0.10
+  # 词法命中在排序里的权重。dense 模式下参与融合排序；hybrid 模式下只作同分微调
+  # （药品名、检查名这类专有词，向量检索常常不如字面匹配可靠）
+  lexical_weight: 0.35
+  # 命中锚点块后向前后各扩一块，补上被切断的上下文
+  neighbor_expand: 1
+
+  # —— 混合检索（PDF 文献 + 图谱共同作答的关键一环）——
+  # hybrid = 稠密向量(dense) + BM25 稀疏向量(sparse) 双路融合；
+  # dense  = 只走向量（旧行为，索引缺 sparse 字段时也会自动回退到这里）。
+  # 与参考文档 03_大健康项目开发指导.doc 的 RETRIEVAL_MODE=hybrid 对齐。
+  retrieval_mode: hybrid
+
+  # 以下参数由 tests/eval/tune_recall.py 的 recall@k 网格搜索标定（50 条评测问题，
+  # train 选参、dev 复核），不要凭直觉改；权重与名额都写进了索引清单的版本指纹，
+  # 改完必须重新 `python -m app.ingest`。详见 README「检索参数标定」一节。
+  # 结论：weighted 优于 RRF（RRF 最优 train_obj=0.8021 vs weighted 0.8292）；
+  #       dw=0.7/sw=0.3 + sparse_reserve=1 让 all R@4 从 0.880 提到 0.900，
+  #       口语改写型命中从 0.840 提到 0.880，dev R@4 保持 1.000 不退化。
+  dense_weight: 0.7
+  sparse_weight: 0.3
+  # 融合算法：weighted = 两路各自 min-max 后加权；rrf = 倒数排名融合。
+  # RRF 已实现、可通过环境变量切换，但本语料实测全面落后，故保留为备选而非默认。
+  fusion: weighted
+  rrf_k: 60
+  # 稀疏名额：top_k 里保底留给「BM25 独有命中」的槽位，这些块不受 dense 余弦
+  # 门槛约束。评测里 1 个最优；调到 2~3 会挤掉本来正确的 dense 块。
+  sparse_reserve: 1
+  # 保底块的余弦下限。0 = 不额外设限；实测 0.30 / 0.42 与 0 等价。
+  sparse_min_score: 0.0
+  # BM25 单路先召回多少候选，融合后再按门槛 + top_k 收敛。
+  # 实测 12 是甜点：8 略降、20 持平、30 反而把 R@4 拉回 0.880。
+  sparse_candidates: 12
+
+  # —— 上下文组装 ——
+  # 一次最多塞多少字进提示词。超了按分数从低到高丢文献块
+  context_char_budget: 2400
+  # 单条文献进上下文最多多长，超长按句末截断
+  context_chunk_chars: 600
+  # 同一篇文档最多取几块，避免一页纸占满上下文
+  max_chunks_per_doc: 2
+
+  # —— 策略 ——
+  # 每次提问都检索（RAG 主链路）。false = 退回「图谱答全就不检索」的旧策略
+  always_retrieve: true
   # 图谱 + 文献混合作答时的门槛，比 min_score 更严。
   # 理由：混合作答是「锦上添花」，图谱已经答了主要部分；
   # 文献只要不够贴题，就该干脆不加，而不是给一条勉强沾边的内容当补充
@@ -58,3 +116,16 @@ rag:
 llm:
   base_url: https://api.deepseek.com
   model: deepseek-chat
+
+# 管理后台。凭据不写这里：账号与会话在 MySQL 中维护（需求 13.3）。
+# 账号密码登录需要开启 features.persistence；不提供静态令牌入口。
+management:
+  role: admin
+
+# 多轮对话。会话由 ConversationRepository 管理（MySQL / 进程内存），
+# 不依赖任何外部缓存服务；这里只控制「带多少上文进提示词」。
+chat:
+  # 最近几轮进上下文。太少则「它/那个」无从判断，太多则挤掉检索到的文献
+  history_turns: 6
+  # 历史的总字数上限，超出从最旧一轮开始丢。历史只用于消歧，不是事实来源
+  history_char_budget: 1200

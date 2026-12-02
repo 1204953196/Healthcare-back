@@ -93,7 +93,7 @@ def _bundle(*names: str) -> EvidenceBundle:
     bundle = EvidenceBundle()
     for name in names:
         bundle = bundle.add(
-            Evidence(kind=EvidenceKind.GRAPH, title=name, summary="belongs_to", source="知识图谱/ai0923")
+            Evidence(kind=EvidenceKind.GRAPH, title=name, summary="belongs_to", source="知识图谱/health")
         )
     return bundle
 

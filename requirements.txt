@@ -9,15 +9,21 @@ neo4j>=5.20
 # 问答记录持久化
 PyMySQL>=1.1
 
-# 缓存（可选能力）
-redis>=5.0
+# 重复问题缓存：进程内实现，无外部服务依赖（已移除 redis）
 
 # 配置
 PyYAML>=6.0
 
+# 管理端文献上传（FastAPI 的 multipart 表单解析）
+python-multipart>=0.0.9
+
 # 文献检索（开启 ENABLE_RAG 才需要）
 # 注意：sentence-transformers 会带进 torch，装完约 2G 磁盘
-pymilvus>=2.4
+# pymilvus >= 2.5 才支持 BM25 Function（混合检索的稀疏路）
+# jieba：Milvus Lite 的 BM25 中文分词器。缺了它中文不切词，
+# 「一氧化氮 / 心肌肥厚」这类专有词在稀疏路上召回 0 条（见 README 检索评测一节）
+jieba>=0.42
+pymilvus>=2.5
 milvus-lite>=2.4
 sentence-transformers>=3.0
 pypdf>=4.0

@@ -47,6 +47,26 @@ DEPARTMENT_INTENT_KEYWORDS: tuple[str, ...] = (
     "挂号",
 )
 
+# 询问「能不能吃」时用的许可词。「能不能吃」「可以吃吗」「能吃水果吗」这类说法
+# 中间往往夹着具体食物，光靠枚举关键词会漏（「能吃」后面跟「水果吗」就匹配不上
+# 「能吃吗」），所以再配合疑问语气判断，见 asks_eat_permission。
+EAT_PERMISSION_HINTS: tuple[str, ...] = (
+    "能不能吃",
+    "可不可以吃",
+    "能否吃",
+    "能不能食用",
+    "能吃",
+    "可以吃",
+    "适合吃",
+    "宜吃",
+)
+
+# 这些是「禁忌」的陈述或问法，不是「允许性」疑问，不能被 asks_eat_permission 抢走
+EAT_LIMIT_HINTS: tuple[str, ...] = ("不能吃", "不可以吃", "不宜吃", "不适合吃", "避免吃", "忌吃")
+
+# 疑问语气收尾。中文问句的标点常被省略，所以标点先剥掉再判断
+QUESTION_TAILS: tuple[str, ...] = ("吗", "么", "呢")
+
 # 以「疾病」为主语时的意图判定，从上到下依次匹配，命中即停。
 DISEASE_INTENT_RULES: tuple[IntentRule, ...] = (
     # 先判药： 「吃什么药」包含「吃什么」，必须抢在饮食规则前面
@@ -89,6 +109,51 @@ SYMPTOM_INTENT_KEYWORDS: tuple[str, ...] = (
     "提示什么",
 )
 
+# 以「药品」为主语：用户想知道这个药有哪些厂家 / 牌子。
+# 图谱里补上「药品→厂商」归属关系后，这类问法才落地成答案；
+# 在此之前查不到数据，会如实回退到「依据不足」，而不是硬答成「治什么病」。
+PRODUCER_INTENT_KEYWORDS: tuple[str, ...] = (
+    "牌子",
+    "品牌",
+    "厂家",
+    "厂商",
+    "生产商",
+    "生产企业",
+    "生产厂家",
+    "哪家生产",
+    "哪家厂",
+    "谁生产",
+    "哪个厂",
+    "哪些厂",
+    "什么厂",
+    "哪个厂家",
+    "哪些厂家",
+    "什么厂家",
+)
+
+# 建议类诉求：用户要的是「怎么办」，而不是「查某个字段」（FR-021）。
+# 图谱里没有「改善办法」「注意事项」这类字段，硬套 10.2 的默认问法一定答偏：
+# 「失眠有什么办法改善」会被答成「失眠可能相关的疾病」。
+# 注意不要收裸「注意」——「注意力不集中」是一个症状名，会被误伤。
+ADVICE_KEYWORDS: tuple[str, ...] = (
+    "改善",
+    "缓解",
+    "调理",
+    "调养",
+    "护理",
+    "保养",
+    "怎么办",
+    "怎么处理",
+    "办法",
+    "注意事项",
+    "注意什么",
+    "该注意",
+    "要注意",
+    "平时注意",
+    "日常注意",
+    "生活上注意",
+)
+
 # 各对象在「没说清意图」时的默认问法（业务规则 10.2）
 DEFAULT_INTENT: dict[HealthObject, QaType] = {
     HealthObject.SYMPTOM: QaType.SYMPTOM_TO_DISEASE,
@@ -102,7 +167,44 @@ DEFAULT_INTENT: dict[HealthObject, QaType] = {
 
 def detect_disease_intent(text: str) -> QaType | None:
     """在疾病视角下判断用户想要什么。判不出来返回 None，由调用方套默认值。"""
+    # 「能不能吃」必须先判：它和「能吃什么」只差一个字，但前者要禁忌清单、
+    # 后者要推荐清单。放进规则表里做不到——许可词后面常常还跟着食物名。
+    if asks_eat_permission(text):
+        return QaType.DISEASE_NO_EAT
+
     for rule in DISEASE_INTENT_RULES:
         if rule.matches(text):
             return rule.qa_type
     return None
+
+
+def asks_eat_permission(text: str) -> bool:
+    """是不是在问「能不能吃 / 可以吃吗」这类许可性问题。
+
+    判定只看两件事：句子里有许可词，且整句是疑问语气。
+    为什么不直接往关键词表里加「能吃吗」：用户实际会说「能吃水果吗」
+    「可以吃鸡蛋么」，食物名夹在中间，枚举关键词一定会漏。
+
+    为什么许可性问题归到「忌吃」而不是「宜吃」：用户真正想确认的是
+    「这个东西我是不是该避开」，禁忌清单能直接回答；推荐清单答不了这个。
+    """
+    cleaned = (text or "").strip().rstrip("？?。.!！")
+    if not cleaned:
+        return False
+    if any(word in cleaned for word in EAT_LIMIT_HINTS):
+        # 「不能吃吗」「忌口吗」已经是禁忌问法，走常规规则即可
+        return False
+    if not any(hint in cleaned for hint in EAT_PERMISSION_HINTS):
+        return False
+    return cleaned.endswith(QUESTION_TAILS) or any(
+        word in cleaned for word in ("能不能", "可不可以", "能否")
+    )
+
+
+def asks_for_producer(text: str) -> bool:
+    """是不是在问「这个药有哪些厂家 / 牌子」。
+
+    只看有没有厂商侧的词，不要求疑问语气——「有哪些牌子」「什么厂家」「生产厂家」
+    陈述式也能命中。判定范围由调用方按本轮 / 整句分别传入。
+    """
+    return any(word in (text or "") for word in PRODUCER_INTENT_KEYWORDS)

@@ -1,9 +1,13 @@
 """复杂问题混合作答测试（FR-022 / FR-024 / FR-025）。
 
 这里要锁住三件事：
-    1. 简单问题绝不能多查一次向量库——FR-024 明确说不要做不必要的查询
+    1. 检索是每次提问的必经阶段——图谱命中也不例外（RAG 主链路）
     2. 复杂问题必须两边都查、合并作答，且两块内容在结构上要分开摆
     3. 混合回答的可靠性只能是 partial——文献摘录不是已确认的事实（FR-023）
+
+RAG 改造后多了一条门槛策略：图谱已答全的简单问题，文献只做补充，
+门槛更严（mixed_min_score）、条数更少（mixed_limit）；
+复杂问题的文献是答案的一部分，用常规门槛。
 """
 
 from __future__ import annotations
@@ -11,12 +15,19 @@ from __future__ import annotations
 import pytest
 
 from app.contexts.consultation.application.ask_question import AskQuestion
+from app.contexts.consultation.application.rag_pipeline import RagPipeline
 from app.contexts.consultation.domain.model.answer import AnswerStatus, Reliability
 from app.contexts.consultation.domain.model.entity_dictionary import EntityDictionary
 from app.contexts.consultation.domain.model.evidence import Evidence, EvidenceBundle, EvidenceKind
 from app.contexts.consultation.domain.model.interpretation import Interpretation
 from app.contexts.consultation.domain.model.qa_type import HealthObject, QaType
 from app.contexts.consultation.domain.model.question import Question
+from app.contexts.consultation.domain.model.retrieval import (
+    RetrievalQuery,
+    RetrievalResult,
+    RetrievalTrace,
+    RetrievedChunk,
+)
 from app.contexts.consultation.domain.port.health import DependencyStatus
 from app.contexts.consultation.domain.service.answer_composer import (
     BOUNDARY_HINT,
@@ -58,21 +69,31 @@ class FakeKnowledge:
         return EvidenceBundle(items=list(self._items))
 
 
-class FakeLiterature:
+class FakeRetriever:
     name = "假文献库"
+    index_version = "test-index-v1"
 
-    def __init__(self, items: list[Evidence] | None = None) -> None:
-        self._items = items if items is not None else []
+    def __init__(self, chunks: list[RetrievedChunk] | None = None) -> None:
+        self._chunks = chunks if chunks is not None else []
         self.calls = 0
         self.last_min_score: float | None = None
 
     def check(self) -> DependencyStatus:
         return DependencyStatus(self.name, True)
 
-    def search(self, question: Question, min_score: float | None = None) -> list[Evidence]:
+    def retrieve(self, query: RetrievalQuery) -> RetrievalResult:
         self.calls += 1
-        self.last_min_score = min_score
-        return list(self._items)
+        self.last_min_score = query.min_score
+        return RetrievalResult(
+            chunks=tuple(self._chunks),
+            trace=RetrievalTrace(
+                executed=True,
+                candidates=len(self._chunks),
+                kept=len(self._chunks),
+                top_score=max((c.score for c in self._chunks), default=0.0),
+                index_version=self.index_version,
+            ),
+        )
 
 
 class FakeGenerator:
@@ -99,6 +120,22 @@ LITERATURE_ITEMS = [
         source="普通感冒诊治共识",
     )
 ]
+
+
+def _chunks(items: list[Evidence], score: float = 0.9) -> list[RetrievedChunk]:
+    """把「期望的文献依据」转成检索器的产出形态。"""
+    return [
+        RetrievedChunk(
+            chunk_id=f"doc{i}:0001",
+            doc_id=f"doc{i}",
+            doc_title=item.source or item.title,
+            page=1,
+            text=item.summary or item.title,
+            score=score,
+            vector_score=score,
+        )
+        for i, item in enumerate(items, start=1)
+    ]
 
 
 # ------------------------------------------------------------ 复杂度判定
@@ -159,29 +196,31 @@ def test_unrecognized_question_is_open():
 def _use_case(
     *,
     knowledge: FakeKnowledge | None = None,
-    literature: FakeLiterature | None = None,
+    literature: FakeRetriever | None = None,
     generator: FakeGenerator | None = None,
     mixed_literature_limit: int = 2,
 ) -> AskQuestion:
     return AskQuestion(
-        classifier=QuestionClassifier(FakeDictionaryPort()),
-        knowledge=knowledge or FakeKnowledge(GRAPH_ITEMS),
-        composer=AnswerComposer(),
+        pipeline=RagPipeline(
+            classifier=QuestionClassifier(FakeDictionaryPort()),
+            knowledge=knowledge or FakeKnowledge(GRAPH_ITEMS),
+            composer=AnswerComposer(),
+            retriever=literature,
+            generator=generator,
+            mixed_literature_limit=mixed_literature_limit,
+            mixed_min_score=MIXED_MIN_SCORE,
+        ),
         repository=InMemoryAnswerRepository(),
-        literature=literature,
-        generator=generator,
-        mixed_literature_limit=mixed_literature_limit,
-        mixed_min_score=MIXED_MIN_SCORE,
     )
 
 
 def test_complex_question_combines_both_sources():
-    literature = FakeLiterature(LITERATURE_ITEMS)
+    literature = FakeRetriever(_chunks(LITERATURE_ITEMS))
     use_case = _use_case(literature=literature)
 
     answer = use_case.execute("感冒有什么症状，平时要注意什么")
 
-    assert literature.calls == 1  # 复杂问题才查文献
+    assert literature.calls == 1  # 复杂问题同样只检索一次（不做多路重复召回）
     assert answer.status is AnswerStatus.ANSWERED
     assert answer.reliability is Reliability.PARTIAL  # 文献摘录不算已确认事实
     assert "咳嗽" in answer.content  # 结构化事实
@@ -192,25 +231,39 @@ def test_complex_question_combines_both_sources():
     assert kinds == {EvidenceKind.GRAPH, EvidenceKind.LITERATURE}
 
 
-def test_simple_question_does_not_touch_literature():
-    """FR-024：简单问题不强制做不必要的查询。"""
-    literature = FakeLiterature(LITERATURE_ITEMS)
+def test_simple_question_retrieves_but_template_stays_on_graph():
+    """简单问题也检索（RAG 主链路），但图谱已答全时模板不掺文献。"""
+    literature = FakeRetriever(_chunks(LITERATURE_ITEMS))
     use_case = _use_case(literature=literature)
 
     answer = use_case.execute("感冒有什么症状")
 
-    assert literature.calls == 0
+    assert literature.calls == 1
     assert answer.reliability is Reliability.SUPPORTED
+    # 依据和正文一致：模板没引文献，就不挂文献依据
+    kinds = {item.kind for item in answer.evidence.items}
+    assert kinds == {EvidenceKind.GRAPH}
+    assert answer.rag_trace["kept"] == 1  # 但检索确实跑过、也确实命中了
 
 
-def test_mixed_search_uses_stricter_threshold():
-    """混合作答是锦上添花：文献不够贴题就该整条不加，而不是勉强凑一段。"""
-    literature = FakeLiterature(LITERATURE_ITEMS)
+def test_supplementary_retrieval_uses_stricter_threshold():
+    """图谱已答全时，文献只是补充：门槛更严，宁缺勿滥。"""
+    literature = FakeRetriever(_chunks(LITERATURE_ITEMS))
     use_case = _use_case(literature=literature)
 
-    use_case.execute("感冒有什么症状，要注意什么")
+    use_case.execute("感冒有什么症状")
 
     assert literature.last_min_score == MIXED_MIN_SCORE
+
+
+def test_literature_only_question_uses_configured_threshold():
+    """图谱没有内容时，文献就是全部答案：用常规门槛，不该被补充门槛挡掉。"""
+    literature = FakeRetriever(_chunks(LITERATURE_ITEMS))
+    use_case = _use_case(knowledge=FakeKnowledge([]), literature=literature)
+
+    use_case.execute("感冒有什么症状")
+
+    assert literature.last_min_score is None  # None = 用配置里的 min_score
 
 
 def test_mixed_answer_cites_only_the_agreed_number():
@@ -224,7 +277,7 @@ def test_mixed_answer_cites_only_the_agreed_number():
         )
         for i in range(1, 5)
     ]
-    use_case = _use_case(literature=FakeLiterature(many), mixed_literature_limit=2)
+    use_case = _use_case(literature=FakeRetriever(_chunks(many)), mixed_literature_limit=2)
 
     answer = use_case.execute("感冒有什么症状，要注意什么")
 
@@ -236,7 +289,7 @@ def test_mixed_answer_cites_only_the_agreed_number():
 
 def test_complex_question_without_literature_still_answers_from_graph():
     """文献查不到，不能连图谱的答案也丢掉。"""
-    use_case = _use_case(literature=FakeLiterature([]))
+    use_case = _use_case(literature=FakeRetriever([]))
 
     answer = use_case.execute("感冒有什么症状，吃药有副作用吗")
 
@@ -248,7 +301,7 @@ def test_complex_question_without_literature_still_answers_from_graph():
 def test_mixed_answer_feeds_both_sources_to_model():
     """FR-025：模型要拿到两边材料才能「综合」，只给图谱它就编不出补充内容。"""
     generator = FakeGenerator()
-    use_case = _use_case(literature=FakeLiterature(LITERATURE_ITEMS), generator=generator)
+    use_case = _use_case(literature=FakeRetriever(_chunks(LITERATURE_ITEMS)), generator=generator)
 
     answer = use_case.execute("感冒有什么症状，要注意什么")
 

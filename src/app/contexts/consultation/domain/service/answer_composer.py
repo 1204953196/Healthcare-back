@@ -21,8 +21,12 @@ from app.contexts.consultation.domain.model.qa_type import QaType
 # 一条回答最多列这么多条，避免刷屏（NFR-PERF-03）
 MAX_LISTED_ITEMS = 20
 
-# 置信度低于这个值，说明问题是靠默认规则猜的
-CONFIDENCE_FLOOR = 0.8
+# 置信度低于这个值，说明问题是靠默认规则猜的。
+#
+# 必须严格大于 question_classifier.CONFIDENCE_DEFAULT（0.8）：分类器只产出
+# 1.0（听清了意图）和 0.8（套默认问法）两档，这里若取 0.8，判断就是
+# 「0.8 < 0.8」恒假，那句「已按最可能的意思作答」永远出不来——曾经就是 0.8。
+CONFIDENCE_FLOOR = 0.9
 
 # 列表型回答：(前缀模板, 是否追加健康边界提示)
 LIST_TEMPLATES: dict[QaType, tuple[str, bool]] = {
@@ -30,6 +34,7 @@ LIST_TEMPLATES: dict[QaType, tuple[str, bool]] = {
     QaType.SYMPTOM_TO_DISEASE: ("出现「{name}」时，可能相关的疾病有：{items}。", False),
     QaType.DISEASE_DRUG: ("「{name}」在知识库范围内的常用药品包括：{items}。", True),
     QaType.DRUG_TO_DISEASE: ("「{name}」主要用于以下情况：{items}。", True),
+    QaType.DRUG_TO_PRODUCER: ("「{name}」目前收录的生产厂商有：{items}。", False),
     QaType.DISEASE_DO_EAT: ("「{name}」适合吃的食物有：{items}。", False),
     QaType.DISEASE_NO_EAT: ("「{name}」应避免的食物有：{items}。", False),
     QaType.FOOD_RECOMMEND_DISEASE: ("「{name}」常用于这些情况的饮食调理：{items}。", False),

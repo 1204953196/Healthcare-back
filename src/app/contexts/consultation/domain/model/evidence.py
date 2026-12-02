@@ -18,18 +18,32 @@ class EvidenceKind(str, Enum):
 
 @dataclass(frozen=True)
 class Evidence:
-    """一条可展示给咨询人员的依据。"""
+    """一条可展示给咨询人员的依据。
+
+    后面四个字段是接 RAG 之后加的，全部带默认值：图谱依据用不到它们，
+    老数据、老测试也就不必改。它们存在的意义是让「依据」能被机器追溯——
+    chunk_id 指回知识库里具体那一块，score 说明它有多贴题，
+    verified 说明它是否经过结构化核验（图谱=True，文献=False）。
+    """
 
     kind: EvidenceKind
     title: str  # 依据的名字，例如「高血压 —表现为→ 头晕」
     summary: str = ""  # 一句话说明，避免把大段原文塞进响应
     source: str = ""  # 来源标识，例如图谱库名、文献标题
+    chunk_id: str = ""  # 知识块标识（仅文献类有）
+    page: int = 0  # 原文页码（仅文献类有）
+    score: float = 0.0  # 检索相关性，0~1
+    verified: bool = True  # 是否属于经过结构化核验的事实
 
     def to_display(self) -> str:
         """拼成给人看的一行字。"""
         if self.summary:
             return f"{self.title}（{self.summary}）"
         return self.title
+
+    @property
+    def is_literature(self) -> bool:
+        return self.kind is EvidenceKind.LITERATURE
 
 
 @dataclass(frozen=True)

@@ -13,17 +13,24 @@ from fastapi import FastAPI
 from app.bootstrap import build_container
 from app.config import Settings, get_settings
 from app.contexts.consultation.interfaces.http.error_handlers import register_error_handlers
+from app.contexts.consultation.interfaces.http.routes_conversations import (
+    router as conversations_router,
+)
 from app.contexts.consultation.interfaces.http.routes_health import router as health_router
 from app.contexts.consultation.interfaces.http.routes_qa import router as qa_router
-from app.contexts.consultation.interfaces.http.routes_records import router as records_router
+from app.contexts.management.interfaces.http.routes_auth import router as admin_auth_router
+from app.contexts.management.interfaces.http.routes_config import router as admin_config_router
+from app.contexts.management.interfaces.http.routes_documents import router as admin_documents_router
+from app.contexts.management.interfaces.http.routes_knowledge import router as admin_knowledge_router
+from app.contexts.management.interfaces.http.routes_operations import router as admin_operations_router
 from app.shared.logging import setup_logging
 
 logger = logging.getLogger(__name__)
 
 DESCRIPTION = """杏林大健康 AI 问答系统后端。
 
-面向大健康企业内部咨询人员：提交自然语言问题，获取带依据参考的回答，
-审核后对外回复。系统定位为信息咨询工具，不构成诊断或处方。
+面向大健康企业内部咨询人员：以多轮对话的方式提问，逐字获取带依据参考的回答，
+回答直接呈现给用户。系统定位为信息咨询工具，不构成诊断或处方。
 """
 
 
@@ -66,8 +73,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     register_error_handlers(app)
     app.include_router(health_router)
+    # 多轮助手：会话管理与 SSE 流式问答（前端主入口）
+    app.include_router(conversations_router, prefix=settings.app.api_prefix)
+    # 兼容保留：改造前的单轮问答，老客户端还能用
     app.include_router(qa_router, prefix=settings.app.api_prefix)
-    app.include_router(records_router, prefix=settings.app.api_prefix)
+    # 管理后台：与咨询侧同一进程，但所有路由都要过 X-Admin-Token
+    admin_prefix = f"{settings.app.api_prefix}/admin"
+    for router in (
+        admin_auth_router,
+        admin_knowledge_router,
+        admin_documents_router,
+        admin_config_router,
+        admin_operations_router,
+    ):
+        app.include_router(router, prefix=admin_prefix)
 
     return app
 

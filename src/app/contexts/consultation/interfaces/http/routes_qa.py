@@ -1,7 +1,7 @@
 """路由：问答（FR-001 ~ FR-003）。
 
 接口层只做三件事：收参数、调用例、把领域对象翻译成响应。
-翻译逻辑放在 mappers.py，历史与审核两个接口复用同一套。
+翻译逻辑放在 mappers.py。
 """
 
 from __future__ import annotations

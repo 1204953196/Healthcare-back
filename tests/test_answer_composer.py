@@ -74,3 +74,28 @@ def test_low_confidence_marks_partial():
 
     assert composed.reliability is Reliability.PARTIAL
     assert "不够明确" in composed.notice
+
+
+def test_default_intent_also_marks_partial():
+    """回归：门槛曾经等于默认置信度（0.8），这句提示永远出不来。
+
+    分类器只有两档：1.0（听清了）和 0.8（套默认问法）。
+    门槛必须严格大于 0.8，否则「按最可能的意思作答」在线上是死代码。
+    """
+    composed = AnswerComposer().compose(
+        _interpretation(QaType.DISEASE_DESC, "高血压", confidence=0.8),
+        _evidence("高血压"),
+    )
+
+    assert composed.reliability is Reliability.PARTIAL
+    assert "不够明确" in composed.notice
+
+
+def test_explicit_intent_stays_supported():
+    composed = AnswerComposer().compose(
+        _interpretation(QaType.DISEASE_DESC, "高血压", confidence=1.0),
+        _evidence("高血压"),
+    )
+
+    assert composed.reliability is Reliability.SUPPORTED
+    assert composed.notice == ""

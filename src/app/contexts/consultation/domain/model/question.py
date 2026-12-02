@@ -22,6 +22,11 @@ class Question:
 
     text: str
     operator: str | None = None  # 提问的咨询人员，当前版本不做账号体系，可为空
+    # 用户本轮的原话。多轮追问时 text 会被补成「上一轮主题句 + 追问」的检索问句，
+    # 那句拼接出来的话适合拿去检索和判意图，但不适合原样丢给模型——模型会把
+    # 两段当成两个问题分别作答（实测会答成「关于A…；关于B…」）。
+    # 所以生成阶段用 prompt_text，取用户真正问出口的那一句。
+    asked: str = ""
 
     def __post_init__(self) -> None:
         cleaned = self._clean(self.text)
@@ -33,6 +38,12 @@ class Question:
 
         # frozen=True 的对象要用 object.__setattr__ 赋值
         object.__setattr__(self, "text", cleaned)
+        object.__setattr__(self, "asked", self._clean(self.asked))
+
+    @property
+    def prompt_text(self) -> str:
+        """交给模型的那一句：本轮原话；没有原话时退回 text（单轮问答）。"""
+        return self.asked or self.text
 
     @property
     def cache_key(self) -> str:

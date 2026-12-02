@@ -26,7 +26,7 @@ def setup_logging(level: str = "INFO") -> None:
     root.addHandler(handler)
 
     # 第三方库的噪音调低，避免 DEBUG 级别下刷屏
-    for noisy in ("neo4j", "pymysql", "urllib3", "httpx", "redis"):
+    for noisy in ("neo4j", "pymysql", "urllib3", "httpx"):
         logging.getLogger(noisy).setLevel(max(logging.WARNING, logging.getLogger().level))
 
 

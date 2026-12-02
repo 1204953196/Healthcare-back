@@ -1,7 +1,7 @@
 """领域层。
 
 这一层是系统的心脏，也是唯一一个「不碰外部技术」的层：
-    - 不 import neo4j / pymysql / redis / openai
+    - 不 import neo4j / pymysql / openai
     - 不知道 HTTP、不知道 JSON
     - 可以直接用纯 Python 单元测试
 

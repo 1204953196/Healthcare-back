@@ -2,6 +2,7 @@
 
 需求文档第 9 章定义了 18 类固定问答。这里把它们落成枚举，每类都标明
 「以什么为主语查什么」，这样上层不用再背字符串。
+（另加一类「药品—厂商」：需求未列入 18 类，但图谱补上药品→厂商归属关系后即可作答。）
 
 注意：这里不出现任何 Cypher、关系名、表名。图谱长什么样属于基础设施层的事，
 领域只负责说清「我要查什么」。
@@ -44,9 +45,10 @@ class QaType(str, Enum):
     FOOD_RECOMMEND_DISEASE = "食品—推荐疾病"
     FOOD_LIMIT_DISEASE = "食品—限制疾病"
 
-    # —— 药品视角 (2 类) ——
+    # —— 药品视角 (3 类) ——
     DISEASE_DRUG = "疾病—药品"
     DRUG_TO_DISEASE = "药品—疾病"
+    DRUG_TO_PRODUCER = "药品—厂商"
 
     # —— 检查视角 (2 类) ——
     DISEASE_CHECK = "疾病—检查"
@@ -65,7 +67,7 @@ class QaType(str, Enum):
 
     @property
     def is_fixed(self) -> bool:
-        """是否属于 18 类固定问答。
+        """是否属于固定问答（图谱可直接作答）。
 
         固定类型可以由图谱直接回答；开放式问题才需要走文献检索 + 生成。
         """
@@ -91,6 +93,7 @@ TARGET_OBJECT: dict[QaType, tuple[HealthObject, HealthObject | None]] = {
     QaType.FOOD_LIMIT_DISEASE: (HealthObject.FOOD, HealthObject.DISEASE),
     QaType.DISEASE_DRUG: (HealthObject.DISEASE, HealthObject.DRUG),
     QaType.DRUG_TO_DISEASE: (HealthObject.DRUG, HealthObject.DISEASE),
+    QaType.DRUG_TO_PRODUCER: (HealthObject.DRUG, HealthObject.PRODUCER),
     QaType.DISEASE_CHECK: (HealthObject.DISEASE, HealthObject.CHECK),
     QaType.CHECK_TO_DISEASE: (HealthObject.CHECK, HealthObject.DISEASE),
     QaType.DISEASE_DEPARTMENT: (HealthObject.DISEASE, HealthObject.DEPARTMENT),

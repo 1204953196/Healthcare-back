@@ -27,3 +27,15 @@ class AnswerCache(Protocol):
     def put(self, question_text: str, answer: CachedAnswer) -> None:
         """写入缓存，TTL 由实现方按配置决定。"""
         ...
+
+    def clear(self) -> int:
+        """清空全部条目，返回清掉的数量。
+
+        管理端在知识 / 索引变更后调用。缓存是增强能力，这里同样不允许抛异常。
+        """
+        ...
+
+    @property
+    def size(self) -> int:
+        """当前条目数，供管理端查看。"""
+        ...

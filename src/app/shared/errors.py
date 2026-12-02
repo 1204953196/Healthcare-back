@@ -45,6 +45,14 @@ class AnswerNotFoundError(AppError):
     user_message = "没有找到这条问答记录。"
 
 
+class ConversationNotFoundError(AppError):
+    """会话不存在（已删除、或 id 传错）。"""
+
+    code = "conversation_not_found"
+    http_status = 404
+    user_message = "这段会话不存在，可能已被删除，请新建一个会话继续。"
+
+
 class KnowledgeSourceUnavailableError(AppError):
     """知识来源（图谱 / 文献）整体不可用，且没有兜底可用。"""
 
@@ -53,9 +61,90 @@ class KnowledgeSourceUnavailableError(AppError):
     user_message = "知识服务暂时不可用，请稍后再试。"
 
 
-class ReviewConflictError(AppError):
-    """记录的审核状态不允许当前操作（例如重复审核）。"""
+# --------------------------------------------------------------------------- #
+# 管理端
+# --------------------------------------------------------------------------- #
+class AdminAuthError(AppError):
+    """登录会话缺失、过期或已撤销。"""
 
-    code = "review_conflict"
+    code = "admin_unauthorized"
+    http_status = 401
+    user_message = "登录已失效，请重新登录。"
+
+
+class AdminNotConfiguredError(AppError):
+    """账号登录依赖的持久化存储未启用。"""
+
+    code = "admin_not_configured"
+    http_status = 503
+    user_message = "管理后台账号体系未启用，请联系管理员配置持久化存储。"
+
+
+class AdminLoginFailedError(AppError):
+    """用户名或密码不匹配。不区分账号是否存在，避免账号枚举。"""
+
+    code = "admin_login_failed"
+    http_status = 401
+    user_message = "用户名或密码错误，或账号已停用。"
+
+
+class AdminAccountExistsError(AppError):
+    """创建账号时用户名重复。"""
+
+    code = "admin_account_exists"
     http_status = 409
-    user_message = "这条回答已经处理过，请刷新后查看。"
+    user_message = "该用户名已存在，请换一个用户名。"
+
+
+class ManagementStorageUnavailableError(AppError):
+    """管理端依赖持久化存储，但当前未开启 / 未配置。"""
+
+    code = "management_storage_unavailable"
+    http_status = 503
+    user_message = "管理数据存储不可用，请检查持久化配置。"
+
+
+class KnowledgeChangeNotFoundError(AppError):
+    code = "knowledge_change_not_found"
+    http_status = 404
+    user_message = "没有找到这条知识变更记录。"
+
+
+class InvalidKnowledgeTransitionError(AppError):
+    """审核状态机不允许的动作。"""
+
+    code = "invalid_transition"
+    http_status = 409
+    user_message = "当前状态不支持该操作，请刷新后重试。"
+
+
+class InvalidKnowledgePayloadError(AppError):
+    """知识条目内容不合法（标签、关系、字段不在白名单内）。"""
+
+    code = "invalid_knowledge_payload"
+    http_status = 400
+    user_message = "知识内容格式不正确，请检查名称、字段与关系类型。"
+
+
+class DocumentNotFoundError(AppError):
+    code = "document_not_found"
+    http_status = 404
+    user_message = "没有找到这份文献。"
+
+
+class InvalidDocumentError(AppError):
+    code = "invalid_document"
+    http_status = 400
+    user_message = "只支持上传 PDF 文献，且单个文件不能超过 20 MB。"
+
+
+class ConfigKeyNotAllowedError(AppError):
+    code = "config_key_not_allowed"
+    http_status = 400
+    user_message = "该配置项不允许在管理端修改。"
+
+
+class IndexRebuildError(AppError):
+    code = "index_rebuild_failed"
+    http_status = 503
+    user_message = "索引重建失败，本次文件变更已撤销，请稍后重试。"

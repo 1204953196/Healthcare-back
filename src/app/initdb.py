@@ -16,16 +16,124 @@ from __future__ import annotations
 
 import logging
 import sys
+from datetime import datetime
 
 import pymysql
 from pymysql.cursors import DictCursor
 
 from app.config import PROJECT_ROOT, build_settings
+from app.contexts.consultation.domain.model.conversation import make_title
 from app.shared.logging import setup_logging
 
 logger = logging.getLogger(__name__)
 
 SCHEMA_FILE = PROJECT_ROOT / "sql" / "schema.sql"
+
+# 改造为多轮助手后新加的列。
+#
+# 为什么不在 schema.sql 里写 ALTER：MySQL 没有 `ADD COLUMN IF NOT EXISTS`，
+# 重复执行会报 1060，整个幂等性就断了。所以补列走这里——
+# 先查 information_schema，缺了才 ALTER。新库由 CREATE TABLE 直接建好，
+# 这一步自然什么都不做。
+MIGRATION_COLUMNS: dict[str, list[tuple[str, str]]] = {
+    "qa_answer_records": [
+        ("conversation_id", "VARCHAR(64) NULL COMMENT '所属会话，老数据为空' AFTER `answer_id`"),
+        ("turn_index", "INT NOT NULL DEFAULT 0 COMMENT '会话内序号，从 1 开始' AFTER `conversation_id`"),
+        ("interrupted", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '流式中断的半截回答' AFTER `turn_index`"),
+    ],
+}
+
+MIGRATION_INDEXES: list[tuple[str, str, str]] = [
+    ("qa_answer_records", "idx_conversation", "(`conversation_id`, `turn_index`)"),
+]
+
+REQUIRED_TABLES = (
+    "conversations",
+    "qa_answer_records",
+    "management_admins",
+    "management_admin_sessions",
+    "management_knowledge_changes",
+    "management_documents",
+    "management_config_overrides",
+    "management_audit_logs",
+)
+
+# 老记录接入会话时用的前缀。一眼能看出这段会话是从改造前的单轮记录搬过来的。
+LEGACY_PREFIX = "legacy-"
+
+
+def _adopt_legacy_rows(cursor, database: str) -> int:
+    """把改造前的单轮记录接进会话模型：一条老记录 = 一段单轮会话。
+
+    为什么不是「全部塞进一个迁移前会话」：老记录彼此无关（「肺炎」「女性疾病」…），
+    合并成一节对话后，轮次上下文是假的。按条拆开，每段会话都还原成它本来的样子——
+    一问、一答。
+
+    幂等：只处理 conversation_id 为空的行，处理完立刻打上归属，重跑不再命中。
+    """
+    cursor.execute(
+        f"SELECT * FROM `{database}`.`qa_answer_records` "
+        "WHERE conversation_id IS NULL OR conversation_id = '' ORDER BY created_at"
+    )
+    rows = cursor.fetchall()
+    for row in rows:
+        conversation_id = f"{LEGACY_PREFIX}{row['answer_id']}"[:64]
+        created = row.get("created_at") or datetime.now()
+        cursor.execute(
+            f"INSERT INTO `{database}`.`conversations` "
+            "(conversation_id, title, operator, turn_count, last_question, created_at, updated_at) "
+            "VALUES (%s, %s, %s, 1, %s, %s, %s) "
+            "ON DUPLICATE KEY UPDATE conversation_id = conversation_id",
+            (
+                conversation_id,
+                make_title(row["question"] or ""),
+                row.get("operator"),
+                (row["question"] or "")[:512],
+                created,
+                created,
+            ),
+        )
+        cursor.execute(
+            f"UPDATE `{database}`.`qa_answer_records` SET conversation_id = %s, turn_index = 1 "
+            "WHERE answer_id = %s",
+            (conversation_id, row["answer_id"]),
+        )
+    return len(rows)
+
+
+def _has_column(cursor, database: str, table: str, column: str) -> bool:
+    cursor.execute(
+        "SELECT 1 FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND COLUMN_NAME = %s LIMIT 1",
+        (database, table, column),
+    )
+    return cursor.fetchone() is not None
+
+
+def _has_index(cursor, database: str, table: str, index: str) -> bool:
+    cursor.execute(
+        "SELECT 1 FROM information_schema.STATISTICS "
+        "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND INDEX_NAME = %s LIMIT 1",
+        (database, table, index),
+    )
+    return cursor.fetchone() is not None
+
+
+def _migrate(cursor, database: str) -> None:
+    """给已存在的旧表补列、补索引。重复执行安全。"""
+    for table, columns in MIGRATION_COLUMNS.items():
+        for column, definition in columns:
+            if _has_column(cursor, database, table, column):
+                continue
+            logger.info("补列：%s.%s", table, column)
+            cursor.execute(f"ALTER TABLE `{database}`.`{table}` ADD COLUMN `{column}` {definition}")
+
+    for table, index, columns in MIGRATION_INDEXES:
+        if _has_index(cursor, database, table, index):
+            continue
+        logger.info("补索引：%s.%s", table, index)
+        cursor.execute(f"ALTER TABLE `{database}`.`{table}` ADD KEY `{index}` {columns}")
+
 
 
 def _statements() -> list[str]:
@@ -75,19 +183,34 @@ def main() -> int:
                 head = " ".join(statement.split())[:60]
                 logger.info("已执行：%s…", head)
 
+            # 老库升级：CREATE TABLE IF NOT EXISTS 不会给已有的表补列
+            _migrate(cursor, config.database)
+
+            # 老记录也要能在新界面里翻到，否则改造之日就是历史丢失之日
+            adopted = _adopt_legacy_rows(cursor, config.database)
+            if adopted:
+                logger.info("存量记录已接入会话：%s 条", adopted)
+
             # 建完立刻验一遍，避免「执行没报错但对象不存在」
             cursor.execute(f"SHOW TABLES FROM `{config.database}`")
             tables = [list(row.values())[0] for row in cursor.fetchall()]
-            if "qa_answer_records" not in tables:
-                logger.error("建表后仍未找到 qa_answer_records，请检查 schema.sql")
+            missing = [name for name in REQUIRED_TABLES if name not in tables]
+            if missing:
+                logger.error("建表后仍未找到 %s，请检查 schema.sql", "、".join(missing))
                 return 1
 
             cursor.execute(f"SELECT COUNT(*) AS c FROM `{config.database}`.`qa_answer_records`")
             count = cursor.fetchone()["c"]
+            cursor.execute(f"SELECT COUNT(*) AS c FROM `{config.database}`.`conversations`")
+            conversation_count = cursor.fetchone()["c"]
     finally:
         connection.close()
 
-    logger.info("完成：qa_answer_records 就绪，当前 %s 条记录", count)
+    logger.info(
+        "完成：conversations %s 段，qa_answer_records %s 条",
+        conversation_count,
+        count,
+    )
     return 0
 
 

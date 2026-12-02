@@ -1,13 +1,7 @@
 """回答（Answer）——聚合根。
 
-一条回答完整记录了「问了什么、答了什么、依据是什么、谁审的」。
-审核规则放在实体内部（充血模型），而不是散落在 service 里：
-
-    只有「待审核」的回答才能被审核；
-    审核必须留下最终回复内容；
-    驳回必须说明原因。
-
-这样无论从 HTTP 还是以后的批量脚本进来，规则都只有一份。
+一条回答完整记录了「问了什么、答了什么、依据是什么」。回答即系统直接
+呈现给用户的最终内容，不再有人工审核环节。
 """
 
 from __future__ import annotations
@@ -17,7 +11,7 @@ from datetime import datetime
 from enum import Enum
 
 from app.contexts.consultation.domain.model.evidence import Evidence, EvidenceBundle
-from app.shared.errors import ReviewConflictError
+from app.contexts.consultation.domain.model.retrieval import Citation
 
 
 class AnswerStatus(str, Enum):
@@ -37,14 +31,6 @@ class Reliability(str, Enum):
     INSUFFICIENT = "insufficient"  # 依据不足，必须提示
 
 
-class ReviewStatus(str, Enum):
-    """审核状态。咨询人员审核完才会给到最终用户。"""
-
-    PENDING = "pending"
-    APPROVED = "approved"
-    REJECTED = "rejected"
-
-
 @dataclass
 class Answer:
     """一条问答记录。"""
@@ -58,39 +44,21 @@ class Answer:
     evidence: EvidenceBundle = field(default_factory=EvidenceBundle)
     operator: str = ""  # 提问的咨询人员
 
-    review_status: ReviewStatus = ReviewStatus.PENDING
-    final_reply: str = ""  # 审核后真正发给用户的话
-    reviewer: str = ""
-    reviewed_at: datetime | None = None
     created_at: datetime | None = None
 
-    # ---------------------------------------------------------------- 领域行为
-    def approve(self, reviewer: str, final_reply: str) -> None:
-        """通过审核，并定稿对外回复。"""
-        if self.review_status is not ReviewStatus.PENDING:
-            raise ReviewConflictError("这条回答已经审核过了。")
+    # RAG 链路的可观测字段。存 dict 而不是强类型，是为了让领域模型不依赖
+    # 检索实现的结构；它们不落库（业务表结构不变），只在响应和日志里出现。
+    rag_trace: dict = field(default_factory=dict)  # 检索执行情况：命中数、最高分、索引版本
+    grounding: dict = field(default_factory=dict)  # 生成结果的接地校验结论
+    used_model: bool = False  # 正文是否由模型生成（False = 模板）
 
-        reply = (final_reply or "").strip()
-        if not reply:
-            # 咨询人员偷懒没写，就沿用系统回答——但一定要有内容
-            reply = self.content.strip()
-        if not reply:
-            raise ReviewConflictError("回复内容不能为空。")
-
-        self.review_status = ReviewStatus.APPROVED
-        self.final_reply = reply
-        self.reviewer = reviewer
-        self.reviewed_at = datetime.now()
-
-    def reject(self, reviewer: str, reason: str) -> None:
-        """驳回：不采纳系统回答，需重新咨询。"""
-        if self.review_status is not ReviewStatus.PENDING:
-            raise ReviewConflictError("这条回答已经审核过了。")
-
-        self.review_status = ReviewStatus.REJECTED
-        self.final_reply = (reason or "").strip()
-        self.reviewer = reviewer
-        self.reviewed_at = datetime.now()
+    # 会话归属。改造前一条回答就是一次独立提问，所以这两个字段缺省为空，
+    # 历史数据读出来也不会报错——它们只描述「属于哪段对话的第几轮」。
+    conversation_id: str = ""
+    turn_index: int = 0
+    # 流式生成中途断掉（用户点了停止、或连接断了）。这种记录仍要留下，
+    # 否则咨询人员会以为刚才那段回答凭空消失；但要标出来，避免被当成完整作答。
+    interrupted: bool = False
 
     # ---------------------------------------------------------------- 便捷判断
     @property
@@ -101,6 +69,18 @@ class Answer:
     @property
     def evidence_titles(self) -> list[str]:
         return [item.to_display() for item in self.evidence.items]
+
+    @property
+    def citations(self) -> list[Citation]:
+        """回答里 [n] 指向的依据清单。
+
+        编号直接由依据顺序推导，不单独存储——存储意味着两份数据可能不同步，
+        而「正文引了 3 段、依据挂了 5 条」正是 RAG 最典型的对不上账。
+        """
+        return [
+            Citation.from_evidence(index, item)
+            for index, item in enumerate(self.evidence.items, start=1)
+        ]
 
     def add_evidence(self, items: list[Evidence]) -> None:
         self.evidence = self.evidence.extend(items)

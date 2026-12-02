@@ -2,19 +2,34 @@
 
 外部依赖全部换成假实现——用例层的职责就是「编排」，
 把这些分支测透，比连真库跑一遍更有价值。
+
+RAG 改造后这里多了一层约定：
+    检索（RetrieverPort）永不抛异常，失败写进 trace.degraded；
+    所以「检索挂了」的用例断言的是「回答仍可用 + trace 标记降级」，
+    而不是「抛异常被兜住」。
 """
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from app.contexts.consultation.application.ask_question import AskQuestion
+from app.contexts.consultation.application.rag_pipeline import RagPipeline
 from app.contexts.consultation.domain.model.answer import AnswerStatus, Reliability
 from app.contexts.consultation.domain.model.cached_answer import CachedAnswer
 from app.contexts.consultation.domain.model.entity_dictionary import EntityDictionary
 from app.contexts.consultation.domain.model.evidence import Evidence, EvidenceBundle, EvidenceKind
 from app.contexts.consultation.domain.model.interpretation import Interpretation
 from app.contexts.consultation.domain.model.qa_type import HealthObject
+from app.contexts.consultation.domain.model.retrieval import (
+    RetrievalQuery,
+    RetrievalResult,
+    RetrievalTrace,
+    RetrievedChunk,
+)
+from app.contexts.consultation.domain.port.generator import GenerationUnavailable
 from app.contexts.consultation.domain.port.health import DependencyStatus
 from app.contexts.consultation.domain.service.answer_composer import AnswerComposer
 from app.contexts.consultation.domain.service.question_classifier import QuestionClassifier
@@ -68,31 +83,59 @@ class FakeCache:
         self._store[question_text] = answer
 
 
-class FakeLiterature:
-    name = "假文献库"
+class FakeRetriever:
+    """假的向量检索器。遵循端口契约：不抛异常，失败写进 trace。"""
 
-    def __init__(self, items: list[Evidence] | None = None, error: Exception | None = None) -> None:
-        self._items = items or []
+    name = "假文献库"
+    index_version = "test-index-v1"
+
+    def __init__(
+        self,
+        chunks: list[RetrievedChunk] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self._chunks = chunks or []
         self._error = error
         self.calls = 0
+        self.last_query: RetrievalQuery | None = None
 
     def check(self) -> DependencyStatus:
         return DependencyStatus(self.name, True)
 
-    def search(self, question, min_score: float | None = None) -> list[Evidence]:
+    def retrieve(self, query: RetrievalQuery) -> RetrievalResult:
         self.calls += 1
+        self.last_query = query
         if self._error:
-            raise self._error
-        return self._items
+            return RetrievalResult(
+                trace=RetrievalTrace(
+                    executed=True,
+                    reason=f"检索不可用：{type(self._error).__name__}",
+                    index_version=self.index_version,
+                    degraded=True,
+                )
+            )
+        return RetrievalResult(
+            chunks=tuple(self._chunks),
+            trace=RetrievalTrace(
+                executed=True,
+                candidates=len(self._chunks),
+                kept=len(self._chunks),
+                top_score=max((c.score for c in self._chunks), default=0.0),
+                index_version=self.index_version,
+            ),
+        )
 
 
-def _literature_evidence() -> list[Evidence]:
+def _literature_chunks(score: float = 0.9) -> list[RetrievedChunk]:
     return [
-        Evidence(
-            kind=EvidenceKind.LITERATURE,
-            title="某某高血压研究（第 3 页）",
-            summary="限盐有助于降低血压。",
-            source="某某高血压研究",
+        RetrievedChunk(
+            chunk_id="hypertension-study:0003",
+            doc_id="hypertension-study",
+            doc_title="某某高血压研究",
+            page=3,
+            text="限盐有助于降低血压。",
+            score=score,
+            vector_score=score,
         )
     ]
 
@@ -120,20 +163,31 @@ def _use_case(
     knowledge: FakeKnowledge,
     *,
     cache: FakeCache | None = None,
-    literature: FakeLiterature | None = None,
+    retriever: FakeRetriever | None = None,
     generator: FakeGenerator | None = None,
 ) -> tuple[AskQuestion, InMemoryAnswerRepository]:
     repository = InMemoryAnswerRepository()
     use_case = AskQuestion(
+        pipeline=_pipeline(knowledge, retriever=retriever, generator=generator),
+        repository=repository,
+        cache=cache,
+    )
+    return use_case, repository
+
+
+def _pipeline(
+    knowledge: FakeKnowledge,
+    *,
+    retriever: FakeRetriever | None = None,
+    generator: FakeGenerator | None = None,
+) -> RagPipeline:
+    return RagPipeline(
         classifier=QuestionClassifier(FakeDictionaryPort()),
         knowledge=knowledge,
         composer=AnswerComposer(),
-        repository=repository,
-        cache=cache,
-        literature=literature,
+        retriever=retriever,
         generator=generator,
     )
-    return use_case, repository
 
 
 def test_answered_with_evidence():
@@ -147,6 +201,23 @@ def test_answered_with_evidence():
     assert "咳嗽、发热" in answer.content
     assert answer.operator == "tester"
     assert repository.get(answer.answer_id) is not None  # 已落库
+
+
+def test_default_intent_answer_is_marked_partial():
+    """回归：只说疾病名、没说想问什么时，可靠性要降一档并提示。
+
+    门槛曾经等于默认置信度，导致这条提示在线上永远不出现。
+    """
+    knowledge = FakeKnowledge(
+        [Evidence(kind=EvidenceKind.GRAPH, title="感冒 · 疾病描述", summary="上呼吸道感染。")]
+    )
+    use_case, _ = _use_case(knowledge)
+
+    answer = use_case.execute("感冒")  # 没带任何意图关键词 → 套默认问法
+
+    assert answer.status is AnswerStatus.ANSWERED
+    assert answer.reliability is Reliability.PARTIAL
+    assert "不够明确" in answer.notice
 
 
 def test_empty_result_is_reported_not_invented():
@@ -193,11 +264,30 @@ def test_cache_reuses_computation_but_records_new_answer():
     assert first.content == second.content
     assert first.answer_id != second.answer_id  # 但两次提问都留了记录
     assert len(repository.list_recent()) == 2
+    # 只有真命中缓存的那次才标 cached，首次计算不能标
+    assert first.rag_trace.get("cached") is not True
+    assert second.rag_trace.get("cached") is True
 
 
-# ------------------------------------------------------------- 文献检索兜底
+def test_cache_key_carries_index_namespace():
+    """换了索引/提示词/模型，缓存键就变——否则会拿到旧知识的答案。"""
+    cache = FakeCache()
+    repository = InMemoryAnswerRepository()
+    use_case = AskQuestion(
+        pipeline=_pipeline(FakeKnowledge([Evidence(kind=EvidenceKind.GRAPH, title="咳嗽")])),
+        repository=repository,
+        cache=cache,
+        cache_namespace="idx-v2:rag.v2:deepseek-chat",
+    )
+
+    use_case.execute("感冒有什么症状")
+
+    assert list(cache._store) == ["idx-v2:rag.v2:deepseek-chat|感冒有什么症状"]
+
+
+# ------------------------------------------------------------- 检索主链路
 def test_falls_back_to_literature_when_graph_is_empty():
-    use_case, _ = _use_case(FakeKnowledge([]), literature=FakeLiterature(_literature_evidence()))
+    use_case, _ = _use_case(FakeKnowledge([]), retriever=FakeRetriever(_literature_chunks()))
 
     answer = use_case.execute("感冒有什么症状")
 
@@ -210,7 +300,7 @@ def test_falls_back_to_literature_when_graph_is_empty():
 
 def test_open_question_is_answered_by_literature():
     """开放式问题（图谱里根本没有这个实体）走文献。"""
-    use_case, _ = _use_case(FakeKnowledge([]), literature=FakeLiterature(_literature_evidence()))
+    use_case, _ = _use_case(FakeKnowledge([]), retriever=FakeRetriever(_literature_chunks()))
 
     answer = use_case.execute("最近总是没力气，平时该注意什么")
 
@@ -218,30 +308,69 @@ def test_open_question_is_answered_by_literature():
     assert answer.evidence.items[0].kind is EvidenceKind.LITERATURE
 
 
-def test_graph_hit_skips_literature():
-    """FR-024：图谱能答就别多查一次向量库。"""
-    literature = FakeLiterature(_literature_evidence())
+def test_graph_hit_still_runs_retrieval():
+    """RAG 的判定线：图谱命中不等于跳过检索。
+
+    改造前这里是「图谱答得上就不查向量库」。那不叫 RAG，叫「图谱问答 + 兜底检索」：
+    模型永远拿不到文献上下文，也没法在生成时补充图谱没有的细节。
+    现在检索是每次提问的必经阶段，图谱只决定「占多少篇幅」。
+    """
+    retriever = FakeRetriever(_literature_chunks())
     use_case, _ = _use_case(
         FakeKnowledge([Evidence(kind=EvidenceKind.GRAPH, title="咳嗽")]),
-        literature=literature,
+        retriever=retriever,
     )
 
     use_case.execute("感冒有什么症状")
 
-    assert literature.calls == 0
+    assert retriever.calls == 1
+    assert retriever.last_query is not None
+    # 查询被改写过：带上实体名，而不是原样丢给向量库
+    assert "感冒" in retriever.last_query.text
 
 
-def test_literature_failure_does_not_break_question():
-    use_case, _ = _use_case(FakeKnowledge([]), literature=FakeLiterature(error=RuntimeError("向量库挂了")))
+def test_template_answer_stays_supported_when_graph_is_enough():
+    """检索有了结果，但模板只陈述图谱事实时，可靠性不该被连带拉低。"""
+    retriever = FakeRetriever(_literature_chunks())
+    use_case, _ = _use_case(
+        FakeKnowledge([Evidence(kind=EvidenceKind.GRAPH, title="咳嗽")]),
+        retriever=retriever,
+    )
 
     answer = use_case.execute("感冒有什么症状")
 
+    assert answer.reliability is Reliability.SUPPORTED
+    assert answer.rag_trace["executed"] is True
+    assert answer.rag_trace["kept"] == 1
+
+
+def test_retrieval_failure_does_not_break_question():
+    """端口契约：检索失败不抛异常，只降级。图谱能答就照答。"""
+    use_case, _ = _use_case(
+        FakeKnowledge([Evidence(kind=EvidenceKind.GRAPH, title="咳嗽")]),
+        retriever=FakeRetriever(error=RuntimeError("向量库挂了")),
+    )
+
+    answer = use_case.execute("感冒有什么症状")
+
+    assert answer.status is AnswerStatus.ANSWERED
+    assert "咳嗽" in answer.content
+    assert answer.rag_trace["degraded"] is True
+
+
+def test_retrieval_failure_is_visible_when_nothing_else_answers(caplog):
+    use_case, _ = _use_case(FakeKnowledge([]), retriever=FakeRetriever(error=RuntimeError("向量库挂了")))
+
+    with caplog.at_level(logging.INFO):
+        answer = use_case.execute("感冒有什么症状")
+
     assert answer.status is AnswerStatus.INSUFFICIENT
     assert "向量库" not in answer.content  # 技术细节不外露
+    assert "文献检索暂时不可用" in answer.notice
 
 
 def test_both_sources_empty_reports_insufficient():
-    use_case, _ = _use_case(FakeKnowledge([]), literature=FakeLiterature([]))
+    use_case, _ = _use_case(FakeKnowledge([]), retriever=FakeRetriever([]))
 
     answer = use_case.execute("感冒有什么症状")
 
@@ -290,6 +419,23 @@ def test_generation_failure_falls_back_to_template():
     assert "模型" not in answer.notice  # 没有用模型，就不该提示「已由模型组织」
 
 
+def test_circuit_open_falls_back_to_template_quietly(caplog):
+    """熔断期间：不发起调用、不打堆栈，用户拿到的仍是模板回答。"""
+    use_case, _ = _use_case(
+        FakeKnowledge([Evidence(kind=EvidenceKind.GRAPH, title="咳嗽")]),
+        generator=FakeGenerator(error=GenerationUnavailable("模型调用熔断中")),
+    )
+
+    with caplog.at_level(logging.INFO):
+        answer = use_case.execute("感冒有什么症状")
+
+    assert answer.status is AnswerStatus.ANSWERED
+    assert "咳嗽" in answer.content
+    assert "模型" not in answer.notice
+    # 已知状态，不该产生 error 级堆栈
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
 def test_empty_model_output_falls_back_to_template():
     use_case, _ = _use_case(
         FakeKnowledge([Evidence(kind=EvidenceKind.GRAPH, title="咳嗽")]),
@@ -315,9 +461,7 @@ class _BrokenRepository(InMemoryAnswerRepository):
 
 def _use_case_with_repository(repository) -> AskQuestion:
     return AskQuestion(
-        classifier=QuestionClassifier(FakeDictionaryPort()),
-        knowledge=FakeKnowledge([Evidence(kind=EvidenceKind.GRAPH, title="咳嗽")]),
-        composer=AnswerComposer(),
+        pipeline=_pipeline(FakeKnowledge([Evidence(kind=EvidenceKind.GRAPH, title="咳嗽")])),
         repository=repository,
     )
 
