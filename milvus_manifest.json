@@ -52,7 +52,7 @@
     "非侵入性迷走神经刺激治疗脑卒中后上肢运动障碍的研究进展_NormalPdf.pdf",
     "鞣花酸改善博来霉素诱导肺损伤的机制_NormalPdf.pdf"
   ],
-  "built_at": "2026-12-02T22:35:12",
+  "built_at": "2026-12-02T22:48:03",
   "schema": "hybrid-dense-bm25-jieba-v2",
   "analyzer": "jieba",
   "retrieval_mode": "hybrid",

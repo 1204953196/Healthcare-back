@@ -16,3 +16,6 @@ storage/
 
 # --- 本地模型权重（models/ 下是本机下载的向量模型，别进版本库）---
 models/
+
+# recall@k 标定用的原始命中缓存（可由 --build-cache 重建）
+tests/eval/.hits_cache.pkl
