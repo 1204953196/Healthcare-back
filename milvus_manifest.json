@@ -1,9 +1,9 @@
 {
-  "version": "82df4bb127b4",
+  "version": "b242960a57ae",
   "embedding_model": "models/bge-small-zh-v1.5",
   "chunk_size": 400,
   "chunk_overlap": 80,
-  "chunks": 1291,
+  "chunks": 933,
   "documents": [
     "BMJ基于心肾事件预防与体质量管理的2型糖尿病治疗药物动态临床实践指南解读",
     "RVG修饰的间充质干细胞外泌体通过转变小胶质细胞极性治疗强迫症",
@@ -26,7 +26,10 @@
     "菌群-肠-脑轴在酒精性脑损伤中的研究进展",
     "降钙素基因相关肽在原发性高血压病情监测中的作用",
     "非侵入性迷走神经刺激治疗脑卒中后上肢运动障碍的研究进展",
-    "鞣花酸改善博来霉素诱导肺损伤的机制"
+    "鞣花酸改善博来霉素诱导肺损伤的机制",
+    "饮用水中七种微量元素与原发性高血压患病率关系的初步研究",
+    "高血压及高血压合并糖尿病的患者血浆可溶性NRP-1与SOD浓度的变化",
+    "麻醉药物与围术期管理影响肿瘤转归：从机制到临床的探索"
   ],
   "sources": [
     "BMJ基于心肾事件预防与体质量管理的2型糖尿病治疗药物动态临床实践指南解读.pdf",
@@ -50,16 +53,20 @@
     "菌群-肠-脑轴在酒精性脑损伤中的研究进展_NormalPdf.pdf",
     "降钙素基因相关肽在原发性高血压病情监测中的作用_NormalPdf.pdf",
     "非侵入性迷走神经刺激治疗脑卒中后上肢运动障碍的研究进展_NormalPdf.pdf",
-    "鞣花酸改善博来霉素诱导肺损伤的机制_NormalPdf.pdf"
+    "鞣花酸改善博来霉素诱导肺损伤的机制_NormalPdf.pdf",
+    "饮用水中七种微量元素与原发性高血压患病率关系的初步研究_NormalPdf.pdf",
+    "高血压及高血压合并糖尿病的患者血浆可溶性NRP-1与SOD浓度的变化_NormalPdf (1).pdf",
+    "麻醉药物与围术期管理影响肿瘤转归：从机制到临床的探索_NormalPdf.pdf"
   ],
-  "built_at": "2026-12-02T22:48:03",
+  "built_at": "2026-12-05T11:10:08",
   "schema": "hybrid-dense-bm25-jieba-v2",
   "analyzer": "jieba",
+  "cleaning": "layout-clean-v1",
   "retrieval_mode": "hybrid",
   "fusion": "weighted",
   "rrf_k": 60,
   "dense_weight": 0.7,
   "sparse_weight": 0.3,
   "sparse_reserve": 1,
-  "sparse_min_score": 0.0
+  "sparse_min_score": 0.6
 }

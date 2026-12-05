@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import math
+
 from app.config import build_settings
 from app.contexts.consultation.domain.model.retrieval import RetrievalQuery
 from app.contexts.consultation.infrastructure.milvus_retriever import _fuse_hits, _select
@@ -93,13 +95,22 @@ def test_rrf_dual_path_hit_outranks_single_path():
 # --------------------------------------------------------------------------- #
 # 稀疏名额：BM25 独有命中绕过 dense 余弦门槛
 # --------------------------------------------------------------------------- #
-def _reserve_case():
-    """a/b 过 dense 门槛，c 是「字面对上但余弦接近 0」的 BM25 独有命中。"""
+def _unit_vector(cosine: float) -> list[float]:
+    """构造与 query 向量 (1, 0) 余弦为 cosine 的单位向量。"""
+    return [cosine, math.sqrt(max(0.0, 1 - cosine * cosine))]
+
+
+def _reserve_case(cosine: float = 0.65):
+    """a/b 过 dense 门槛，c 是「字面对上」的 BM25 独有命中。
+
+    c 的余弦默认 0.65：过了 60% 硬门槛，但低于「最高分 - score_margin」的
+    相对门槛（0.9 - 0.10 = 0.80），所以只有稀疏名额能把它捞回来。
+    """
     q, vector = _query(), [1.0, 0.0]
     dense = [_hit("a", 0.9, "高血压 用药 指南"), _hit("b", 0.85, "高血压 随访")]
     sparse = [
         _hit("a", -2.0, "高血压 用药 指南"),
-        _hit("c", -1.5, "氨氯地平 用药 剂量", [0.0, 1.0]),  # cosine=0
+        _hit("c", -1.5, "氨氯地平 用药 剂量", _unit_vector(cosine)),
     ]
     fused = _fuse_hits(
         dense, sparse, q, vector,
@@ -135,14 +146,23 @@ def test_sparse_reserve_admits_bm25_only_hit_and_occupies_a_top_k_slot():
 
     assert used == 1
     ids = [r["id"] for r in final]
-    assert "c" in ids  # 绕过 0.55 的 dense 余弦门槛入选
+    assert "c" in ids  # 过了 60% 硬门槛，但低于「最高分 - margin」的相对门槛，靠名额入选
     assert "b" not in ids  # 名额占的是 top_k 内槽位，不是额外追加
     assert len(final) == 2  # 不会超出 top_k
 
 
 def test_sparse_min_score_blocks_unrelated_reserved_hit():
     q, fused = _reserve_case()
-    final, used = _select_reserve(fused, q, reserve=1, floor=0.30)
+    # sparse_min_score 只能在 60% 硬门槛之上再收紧：0.65 → 0.70 就挡掉
+    final, used = _select_reserve(fused, q, reserve=1, floor=0.70)
+    assert used == 0
+    assert "c" not in [r["id"] for r in final]
+
+
+def test_sparse_min_score_cannot_lower_the_hard_cosine_floor():
+    """sparse_min_score 配成 0 也不能让低于 60% 余弦的块进答案。"""
+    q, fused = _reserve_case(cosine=0.55)
+    final, used = _select_reserve(fused, q, reserve=1, floor=0.0)
     assert used == 0
     assert "c" not in [r["id"] for r in final]
 
@@ -165,7 +185,7 @@ def test_calibrated_defaults_are_loaded():
     assert rag.fusion == "weighted"  # RRF 实测不占优，保留为备选
     assert (rag.dense_weight, rag.sparse_weight) == (0.7, 0.3)
     assert rag.sparse_reserve == 1
-    assert rag.sparse_min_score == 0.0
+    assert rag.sparse_min_score == 0.60
     assert (rag.candidates, rag.sparse_candidates) == (12, 12)
 
 
