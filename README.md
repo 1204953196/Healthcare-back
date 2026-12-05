@@ -13,6 +13,9 @@
 
 ## 快速开始
 
+以下命令都在 `Healthcare-back` 目录下执行（`app` 包在 `src/` 里，目录不对会报
+`ModuleNotFoundError: No module named 'app'`）。
+
 ```powershell
 # 1. 配置：复制模板，填上本机数据库密码（已不再需要 Redis）
 Copy-Item .env.example .env
@@ -21,7 +24,7 @@ Copy-Item .env.example .env
 pip install -r requirements.txt
 
 # 3. 建库建表（幂等，重复执行不会动数据；含管理人员账号与会话表）
-$env:PYTHONPATH = "src"
+$env:PYTHONPATH = "$PWD\src"
 python -m app.initdb
 
 # 4. 创建首个管理人员（交互输入密码，不会写入命令行或配置文件）
@@ -31,7 +34,7 @@ python -m app.create_admin --username admin --display-name "管理人员"
 python -m app.ingest
 
 # 6. 启动
-python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+python -m uvicorn app.main:app --reload --app-dir src --host 127.0.0.1 --port 8000
 ```
 
 - 健康检查：<http://127.0.0.1:8000/health>
@@ -42,6 +45,13 @@ python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 > 第3 步不做会怎样：问答照样能答（回答已经生成了），但记录一条都写不进去。
 > 历史列表为空。第 4 步不做则没有管理人员可以登录。第 5 步不做则开放式问题查不到文献。
 > 后两项都不影响启动。
+
+> `PYTHONPATH` 用 `"$PWD\src"`（绝对路径）而不是 `"src"`：相对路径的含义随当前目录变化，
+> 换个目录启动就会找不到 `app`。第 6 步的 `--app-dir src` 作用相同，二者有一个即可。
+>
+> **报错时的表现容易被误判**：`--reload` 的父进程只负责监听端口，真正的 `import app.main`
+> 在子进程里做。路径不对时子进程报 `ModuleNotFoundError: No module named 'app'` 后退出，
+> 但父进程仍在监听 8000，`netstat` 也显示端口被占——服务其实是坏的，请求到不了应用。
 
 > 8000 端口被占用时换一个端口即可：`--port 8010`。
 > 真正的监听地址用uvicorn 命令行决定，`base.yaml` 里的 `server.host/port` 只是记录。
@@ -600,7 +610,7 @@ graph_count / literature_count` 直接暴露「用了哪种检索、怎么融合
 首次使用要建一次索引：
 
 ```powershell
-$env:PYTHONPATH = "src"
+$env:PYTHONPATH = "$PWD\src"
 python -m app.ingest
 ```
 
@@ -676,7 +686,7 @@ python -m app.ingest
 **怎么路*（后端根目录）：
 
 ```powershell
-$env:PYTHONPATH = "src"
+$env:PYTHONPATH = "$PWD\src"
 python -m tests.eval.tune_recall --build-cache   # 首次 / 换索引后：缓存贵的检索结果
 python -m tests.eval.tune_recall                 # 1620 组参数网格搜索
 python -m tests.eval.tune_recall --report        # 只看当前线上配置

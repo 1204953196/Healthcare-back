@@ -5,7 +5,10 @@ from app.config import MySQLConfig, build_settings
 from app.contexts.consultation.application.check_health import HealthReport
 from app.contexts.consultation.infrastructure.embedding import EmbeddingModel
 from app.contexts.consultation.infrastructure.mysql_client import MySQLClient
-from app.contexts.management.application.operations import ViewRuntimeStatus
+from app.contexts.management.application.operations import (
+    ClearAnswerCache,
+    ViewRuntimeStatus,
+)
 from app.contexts.management.infrastructure.document_repository_mysql import (
     MySQLDocumentRepository,
 )
@@ -180,6 +183,60 @@ def test_runtime_status_ttl_zero_disables_cache():
     status.execute()
     status.execute()
     assert health.calls == 2
+
+
+class MutableCacheAdmin:
+    """清缓存后 size 会变化，用来验证运行总览是否同步刷新。"""
+
+    def __init__(self) -> None:
+        self._size = 2
+
+    def clear(self) -> int:
+        cleared = self._size
+        self._size = 0
+        return cleared
+
+    def stats(self) -> dict:
+        return {"enabled": True, "size": self._size, "namespace": "ns"}
+
+
+class FakeAudit:
+    def __init__(self) -> None:
+        self.actions: list[str] = []
+
+    def append(self, action, *args, **kwargs) -> None:
+        self.actions.append(action)
+
+
+def test_clear_cache_invalidates_runtime_status_cache():
+    """清空重复问题缓存后，运行总览的 TTL 缓存必须立即失效，否则卡片仍显示旧条数。"""
+    health = FakeHealth()
+    cache_admin = MutableCacheAdmin()
+    status = ViewRuntimeStatus(health, FakeIndexer(), cache_admin, ttl_seconds=60)
+
+    assert status.execute()["cache"]["size"] == 2
+    assert health.calls == 1
+
+    clearer = ClearAnswerCache(
+        cache_admin, FakeAudit(), on_cleared=status.invalidate
+    )
+    assert clearer.execute()["cleared"] == 2
+
+    after = status.execute()
+    assert after["cache"]["size"] == 0
+    assert health.calls == 2  # 失效后重新探活，而不是命中 TTL 旧值
+
+
+def test_clear_cache_without_callback_leaves_stale_status():
+    """控制组：未挂失效回调时，紧接的读取仍命中 TTL 旧值，证明回调是同步关键。"""
+    health = FakeHealth()
+    cache_admin = MutableCacheAdmin()
+    status = ViewRuntimeStatus(health, FakeIndexer(), cache_admin, ttl_seconds=60)
+
+    assert status.execute()["cache"]["size"] == 2
+    ClearAnswerCache(cache_admin, FakeAudit()).execute()  # 未传 on_cleared
+    assert status.execute()["cache"]["size"] == 2  # 仍旧
+    assert health.calls == 1
 
 
 def test_document_metadata_batch_upsert_uses_one_statement(monkeypatch):

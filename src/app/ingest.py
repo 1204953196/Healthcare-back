@@ -2,7 +2,7 @@
 
 用法：
 
-    $env:PYTHONPATH = "src"
+    $env:PYTHONPATH = "$PWD\src"
     python -m app.ingest
 
 首次运行会下载向量模型：dev 配置用的是 models/bge-small-zh-v1.5（96M），

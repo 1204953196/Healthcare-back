@@ -1,6 +1,9 @@
 """应用入口。
 
-启动：$env:PYTHONPATH = "src"; python -m uvicorn app.main:app --reload
+启动（在 Healthcare-back 目录下执行）：
+    python -m uvicorn app.main:app --reload --app-dir src --host 127.0.0.1 --port 8000
+--app-dir 指向 src，reload 派生的子进程才能 import app；不写它就必须先设
+PYTHONPATH（要用绝对路径，相对路径"src"的含义取决于当前目录）。
 """
 
 from __future__ import annotations

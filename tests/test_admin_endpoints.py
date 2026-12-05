@@ -305,10 +305,13 @@ def admin_env(tmp_path, monkeypatch):
 
     container.mgmt_list_configs = ListConfigs(settings, fake.overrides)
     container.mgmt_update_config = UpdateConfig(fake.overrides, fake.audit)
+    cache_admin = FakeCacheAdmin()
     container.mgmt_runtime_status = ViewRuntimeStatus(
-        fake.health, fake.indexer, FakeCacheAdmin()
+        fake.health, fake.indexer, cache_admin
     )
-    container.mgmt_clear_cache = ClearAnswerCache(FakeCacheAdmin(), fake.audit)
+    container.mgmt_clear_cache = ClearAnswerCache(
+        cache_admin, fake.audit, on_cleared=container.mgmt_runtime_status.invalidate
+    )
     container.mgmt_list_audit = ListAuditLogs(fake.audit)
 
     return TestClient(app), app, fake
@@ -524,6 +527,11 @@ def test_runtime_status_cache_and_audit(admin_env):
     cleared = client.post("/v1/admin/runtime/cache/clear", headers=HEADERS)
     assert cleared.status_code == 200
     assert cleared.json()["cleared"] == 3
+
+    # 清缓存必须让运行总览的 TTL 缓存失效，否则紧接着刷新仍显示旧条数
+    third = client.get("/v1/admin/runtime/status", headers=HEADERS)
+    assert third.status_code == 200
+    assert fake.health.calls == 2
 
     logs = client.get("/v1/admin/runtime/audit-logs?action=cache.clear", headers=HEADERS)
     assert logs.status_code == 200

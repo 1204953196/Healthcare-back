@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Protocol
+from typing import Callable, Protocol
 
 from app.contexts.consultation.application.check_health import CheckHealth
 from app.contexts.management.domain.port.config import AuditRepository
@@ -115,14 +115,32 @@ class ListRuntimeLogs:
 
 
 class ClearAnswerCache:
-    def __init__(self, cache_admin: CacheAdmin, audit: AuditRepository) -> None:
+    def __init__(
+        self,
+        cache_admin: CacheAdmin,
+        audit: AuditRepository,
+        on_cleared: Callable[[], None] | None = None,
+    ) -> None:
         self._cache_admin = cache_admin
         self._audit = audit
+        # 运行总览对 cache.size 做了 TTL 缓存；清空后必须主动失效，否则管理页
+        # 紧接着刷新拿到的仍是旧条数（TC-050 同类的缓存一致性缺口）。
+        self._on_cleared = on_cleared
 
     def execute(self, operator: str = "admin") -> dict:
         cleared = self._cache_admin.clear()
         self._audit.append("cache.clear", "cache", "", {"cleared": cleared}, operator)
+        self._notify_cleared()
         return {"cleared": cleared, **self._cache_admin.stats()}
+
+    def _notify_cleared(self) -> None:
+        if self._on_cleared is None:
+            return
+        try:
+            self._on_cleared()
+        except Exception:
+            # 运行状态缓存失效失败不能阻断缓存清理（12.4）
+            pass
 
 
 class ListAuditLogs:

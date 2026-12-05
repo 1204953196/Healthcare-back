@@ -6,7 +6,7 @@
 用同一份 `_fuse_hits` / `_select` 计算 recall@k ——标出来的参数就是线上会用的。
 
 用法（后端根目录）：
-    $env:PYTHONPATH = "src"
+    $env:PYTHONPATH = "$PWD\src"
     python -m tests.eval.tune_recall --build-cache     # 首次或重建索引后
     python -m tests.eval.tune_recall                   # 网格搜索，打印结果
     python -m tests.eval.tune_recall --report          # 只看当前线上配置的表现

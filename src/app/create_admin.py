@@ -2,7 +2,7 @@
 
 用法（先执行 python -m app.initdb）：
 
-    $env:PYTHONPATH = "src"
+    $env:PYTHONPATH = "$PWD\src"
     python -m app.create_admin --username admin --display-name "管理人员"
     python -m app.create_admin --username audit_user --reset-password
 

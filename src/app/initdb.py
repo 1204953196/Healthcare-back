@@ -2,7 +2,7 @@
 
 用法：
 
-    $env:PYTHONPATH = "src"
+    $env:PYTHONPATH = "$PWD\src"
     python -m app.initdb
 
 为什么单独做一个命令，而不是启动时自动建：

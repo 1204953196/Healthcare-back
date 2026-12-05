@@ -44,7 +44,7 @@ RETURN elementId(n) AS id,
        labels(n) AS labels,
        coalesce(toString(n.name), '') AS name,
        properties(n) AS properties
-ORDER BY head(labels(n)), coalesce(toString(n.name), '')
+ORDER BY labels, name
 SKIP $offset LIMIT $limit
 """
 
@@ -60,7 +60,7 @@ RETURN count(n) AS total
 _RELATION_TYPES_CYPHER = """
 MATCH ()-[r]->()
 RETURN type(r) AS type, count(r) AS total
-ORDER BY type(r)
+ORDER BY type
 """
 
 # 按单个类型取样，关系类型名用参数传入，避免拼接外部输入进 Cypher。
@@ -103,7 +103,7 @@ RETURN elementId(r) AS id,
        labels(b) AS target_labels,
        coalesce(toString(b.name), elementId(b)) AS target_name,
        properties(r) AS properties
-ORDER BY type(r), source_name, target_name
+ORDER BY type, source_name, target_name
 SKIP $offset LIMIT $limit
 """
 

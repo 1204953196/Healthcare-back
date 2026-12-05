@@ -727,7 +727,9 @@ def build_container(settings: Settings) -> Container:
         mgmt_update_config=UpdateConfig(config_overrides, audit, apply_config_value),
         mgmt_runtime_status=runtime_status,
         mgmt_reset_model=ResetModelCircuit(generator, audit),
-        mgmt_clear_cache=ClearAnswerCache(cache_admin, audit),
+        mgmt_clear_cache=ClearAnswerCache(
+            cache_admin, audit, on_cleared=runtime_status.invalidate
+        ),
         mgmt_list_logs=ListRuntimeLogs(),
         mgmt_list_answers=ListAnswers(repository),
         mgmt_get_answer=GetAnswer(repository),

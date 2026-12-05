@@ -1,9 +1,9 @@
 {
-  "version": "b242960a57ae",
+  "version": "a8fc403c9cc7",
   "embedding_model": "models/bge-small-zh-v1.5",
   "chunk_size": 400,
   "chunk_overlap": 80,
-  "chunks": 933,
+  "chunks": 917,
   "documents": [
     "BMJ基于心肾事件预防与体质量管理的2型糖尿病治疗药物动态临床实践指南解读",
     "RVG修饰的间充质干细胞外泌体通过转变小胶质细胞极性治疗强迫症",
@@ -58,7 +58,7 @@
     "高血压及高血压合并糖尿病的患者血浆可溶性NRP-1与SOD浓度的变化_NormalPdf (1).pdf",
     "麻醉药物与围术期管理影响肿瘤转归：从机制到临床的探索_NormalPdf.pdf"
   ],
-  "built_at": "2026-12-05T11:10:08",
+  "built_at": "2026-12-05T11:55:13",
   "schema": "hybrid-dense-bm25-jieba-v2",
   "analyzer": "jieba",
   "cleaning": "layout-clean-v1",
