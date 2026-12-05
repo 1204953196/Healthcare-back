@@ -23,6 +23,8 @@ from app.contexts.consultation.domain.model.interpretation import Interpretation
 from app.contexts.consultation.domain.model.qa_type import QaType
 from app.contexts.consultation.domain.model.question import Question
 from app.contexts.consultation.domain.model.retrieval import RetrievalQuery
+from app.contexts.consultation.domain.service.conversation_memory import split_anchor
+from app.contexts.consultation.domain.service.intent_rules import population_terms
 
 # 口语外壳。顺序有意义：长的先删，否则「有什么」会被「什么」吃掉一半
 FILLER_PHRASES: tuple[str, ...] = (
@@ -56,6 +58,9 @@ FILLER_CHARS = "吗呢吧啊呀哦嘛哈?"
 INTENT_TERMS: dict[QaType, tuple[str, ...]] = {
     QaType.DISEASE_SYMPTOM: ("症状", "临床表现", "表现为"),
     QaType.SYMPTOM_TO_DISEASE: ("可能疾病", "相关疾病", "病因"),
+    # 处理建议的检索词：语料里写的是「护理」「注意事项」「如何缓解」，
+    # 补这些词能让「怎么办」这类口语问法召回到更贴题的段落。
+    QaType.SYMPTOM_ADVICE: ("注意事项", "护理", "缓解", "就诊"),
     QaType.DISEASE_CAUSE: ("病因", "原因", "发病机制"),
     QaType.DISEASE_PREVENT: ("预防", "预防措施"),
     QaType.DISEASE_CURE_WAY: ("治疗", "治疗方式", "疗法"),
@@ -82,6 +87,14 @@ INTENT_TERMS: dict[QaType, tuple[str, ...]] = {
 # 单字助词在中文里几乎不携带检索信息，留着只会污染字面匹配
 STOP_CHARS = "的了和是与及或在有对把被就都也还很太更最请问吗呢吧啊呀哦嘛哈"
 
+# 清洗后至少要剩这么多个「实字」才算有效检索串。
+# 低于这个数说明口语外壳被删得连意思都不剩了（例如「这是怎么啦」→「这啦」），
+# 拿它去检索只会召回到噪声，此时退回原句更安全。
+MIN_QUERY_CHARS = 2
+# 清洗后剩下的实字不足原句的一半，同样判定为「删过头」。
+# 口语外壳一般占不到半句；占到了说明删掉的其实是内容而不是外壳。
+MIN_KEEP_RATIO = 0.5
+
 
 class QueryPlanner:
     """问题 → 检索请求。无状态，可放心复用。"""
@@ -95,19 +108,29 @@ class QueryPlanner:
         min_score: float | None = None,
     ) -> RetrievalQuery:
         original = question.text
-        cleaned = self._strip_filler(original)
+        # 多轮问句是「上一轮主题 + 本轮追问」。上一轮的实体名已经由理解阶段放进
+        # subject_name，这里只需本轮内容——把整段（含上一轮的意图词）送进向量检索，
+        # 会让「孕妇能吃杏仁吗」召回上一轮高血压的文献。
+        _, current = split_anchor(original)
+        cleaned = self._strip_filler(current)
+        if _is_over_stripped(current, cleaned):
+            # 清洗过头的兜底：删词规则是给「口语外壳」准备的，
+            # 碰上「这是怎么啦」这类几乎没有实义的句子会把内容一起删掉。
+            # 检索宁可多带几个语气词，也不能拿一个空壳去查。
+            cleaned = _strip_punctuation(current) or cleaned
 
         entity = (interpretation.subject_name if interpretation else "") or ""
         intent_terms = INTENT_TERMS.get(
             interpretation.qa_type if interpretation else QaType.UNKNOWN, ()
         )
+        populations = population_terms(current)
 
-        # 装配顺序即重要性：实体最前，意图词次之，清洗后的原问题兜底。
+        # 装配顺序即重要性：实体、人群、意图词，最后是清洗后的本轮原话。
         # 向量模型对长串不敏感，但重排和日志都能从固定顺序里受益。
-        parts = [entity, " ".join(intent_terms), cleaned]
+        parts = [entity, " ".join(populations), " ".join(intent_terms), cleaned]
         text = " ".join(part for part in parts if part).strip()
 
-        terms = tuple(dict.fromkeys(t for t in (entity, *intent_terms) if t))
+        terms = tuple(dict.fromkeys(t for t in (entity, *populations, *intent_terms) if t))
         return RetrievalQuery(
             text=text or original,
             original=original,
@@ -123,9 +146,35 @@ class QueryPlanner:
         for phrase in FILLER_PHRASES:
             cleaned = cleaned.replace(phrase, "")
 
-        # 问号、感叹号在检索里没有意义，全角半角都要处理
-        for char in "？！?！，,。；;：:":
-            cleaned = cleaned.replace(char, " ")
-
+        cleaned = _strip_punctuation(cleaned)
         cleaned = "".join(ch for ch in cleaned if ch not in STOP_CHARS)
         return " ".join(cleaned.split())
+
+
+def _strip_punctuation(text: str) -> str:
+    """问号、感叹号、逗号在检索里没有意义，全角半角都换成空格。"""
+    cleaned = text or ""
+    for char in "？！?！，,。；;：:":
+        cleaned = cleaned.replace(char, " ")
+    return " ".join(cleaned.split())
+
+
+def _info_chars(text: str) -> int:
+    """数「实字」：空白和标点不算，用来判断清洗后还剩多少信息。"""
+    return sum(1 for ch in (text or "") if not ch.isspace() and not _is_punctuation(ch))
+
+
+def _is_over_stripped(original: str, cleaned: str) -> bool:
+    """清洗是不是把内容也删掉了。
+
+    两道判据：剩得太少（不足 2 个实字），或剩不到原句实字的一半。
+    都只针对「几乎没有实义的句子」，正常问句的外壳占比远不到一半。
+    """
+    kept = _info_chars(cleaned)
+    if kept < MIN_QUERY_CHARS:
+        return True
+    return kept < _info_chars(original) * MIN_KEEP_RATIO
+
+
+def _is_punctuation(ch: str) -> bool:
+    return ch in "？！?！，,。；;：:、（）()「」《》…—~～"

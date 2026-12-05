@@ -34,11 +34,16 @@ class Evidence:
     page: int = 0  # 原文页码（仅文献类有）
     score: float = 0.0  # 检索相关性，0~1
     verified: bool = True  # 是否属于经过结构化核验的事实
+    # 附加说明，默认空。目前用于「疾病→用药」答案里给每个药补上生产厂商
+    # （例：note=「生产厂商：999、长春普华」）。不影响依据去重键 (title, summary)，
+    # 也不参与「查看更多」翻页重放，只影响正文/依据清单的呈现。
+    note: str = ""
 
     def to_display(self) -> str:
         """拼成给人看的一行字。"""
-        if self.summary:
-            return f"{self.title}（{self.summary}）"
+        parts = [p for p in (self.summary, self.note) if p]
+        if parts:
+            return f"{self.title}（{'；'.join(parts)}）"
         return self.title
 
     @property

@@ -15,6 +15,8 @@ class Admin:
     role: str
     password_hash: str
     is_active: bool
+    # 功能权限键；统一角色 manager 下所有账号均按此生效（历史 admin 兼容全量）。
+    permissions: tuple[str, ...] = ()
     created_at: datetime | None = None
     updated_at: datetime | None = None
     last_login_at: datetime | None = None
@@ -27,7 +29,10 @@ class AdminIdentity:
     username: str
     display_name: str
     role: str
+    # 已经展开后的生效权限，接口层与前端直接使用。
+    permissions: tuple[str, ...] = ()
     source: str = "session"
+    admin_id: str = ""
 
 
 @dataclass(frozen=True)

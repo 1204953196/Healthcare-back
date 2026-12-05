@@ -26,5 +26,14 @@ class AuditRepository(Protocol):
     ) -> None:
         ...
 
-    def list(self, limit: int = 50, action: str = "") -> list[dict]:
+    def list(
+        self,
+        limit: int = 50,
+        action: str = "",
+        keyword: str = "",
+        offset: int = 0,
+    ) -> list[dict]:
+        ...
+
+    def count(self, action: str = "", keyword: str = "") -> int:
         ...

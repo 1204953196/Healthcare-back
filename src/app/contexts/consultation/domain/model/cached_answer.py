@@ -27,6 +27,9 @@ class CachedAnswer:
     reliability: Reliability
     notice: str = ""
     evidence: tuple[Evidence, ...] = ()
+    # 图谱命中总数。缓存命中时也要能提示「另有 N 项未列出」，否则同一问题
+    # 第一次答得完整、第二次（命中缓存）反而把提示吞掉了。
+    evidence_total: int | None = None
     # RAG 观测字段跟着缓存走：命中缓存时也要能回答「这次检索命中了什么」
     trace: dict = field(default_factory=dict)
     grounding: dict = field(default_factory=dict)
@@ -40,6 +43,7 @@ class CachedAnswer:
             reliability=answer.reliability,
             notice=answer.notice,
             evidence=tuple(answer.evidence.items),
+            evidence_total=answer.evidence.total,
             trace=dict(answer.rag_trace),
             grounding=dict(answer.grounding),
             used_model=answer.used_model,

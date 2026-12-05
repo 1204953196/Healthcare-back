@@ -1,9 +1,15 @@
 # Healthcare-back
 
-杏林大健康AI 问答系统后端。面向大健康企业内部的**咨询人员**：用自然语言提问，
+素.问AI 问答系统后端。面向大健康企业内部的**咨询人员**：用自然语言提问，
 拿到带依据参考的回答，回答直接呈现给用户。
 
 系统定位是信息咨询工具，不做诊断、不开处方。
+
+> **2026-12-05 精简说明**：整理项目时删除了不影响运行的文件——测试套件 `tests/`
+> （54 个测试文件 / 464 个测试函数 / 521 个用例）与 `pytest.ini` 已移除，
+> 完整备份见上级目录 `_cleanup_backup_20261205.zip`——其中含尚未纳入 git 的新测试
+> 文件，是完整取回的唯一来源；`git checkout -- tests pytest.ini` 只能取回已入库部分。
+> 下文「测试」「检索参数标定」等章节描述的即是该测试套件，属历史记录。
 
 ## 快速开始
 
@@ -19,7 +25,7 @@ $env:PYTHONPATH = "src"
 python -m app.initdb
 
 # 4. 创建首个管理人员（交互输入密码，不会写入命令行或配置文件）
-python -m app.create_admin --username admin --display-name "系统管理员"
+python -m app.create_admin --username admin --display-name "管理人员"
 
 # 5. 首次使用建一次文献索引（dev 里rag 默认开着；只建库不建索引，检索会一直空，
 python -m app.ingest
@@ -40,6 +46,57 @@ python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 > 8000 端口被占用时换一个端口即可：`--port 8010`。
 > 真正的监听地址用uvicorn 命令行决定，`base.yaml` 里的 `server.host/port` 只是记录。
 
+## 统一角色与功能权限
+
+管理后台只有一种角色「管理人员」：所有账号共用同一个登录入口，能做什么
+完全由功能权限决定，不再区分系统管理员 / 系统维护人员。
+
+| 权限键 | 模块 |
+| --- | --- |
+| `overview` | 运行总览 |
+| `knowledge.nodes` | 节点管理 |
+| `knowledge.relations` | 关系管理 |
+| `knowledge.graph` | 图谱核对 |
+| `documents` | 文献管理 |
+| `config` | 系统配置 |
+| `audit` | 操作审计 |
+| `users` | 用户管理 |
+
+- 所有账号（含命令行创建的首个账号）一律是 `manager`（管理人员）；
+- 拥有 `users` 权限即可在「用户管理」中新增账号并分配功能权限；
+- 只能授予自己已有的权限，也不能维护权限高于自己的账号；
+- 权限变更立即生效，下一次请求就会按新权限校验；
+- 停用账号或重置密码会立即撤销该账号的全部登录会话；
+- 系统至少保留一个启用且拥有 `users` 权限的账号；当前登录账号不能停用/删除自己，
+  也不能移除自己的 `users` 权限。
+
+命令行创建首个账号时默认授予全部权限，也可以只授予部分：
+
+```powershell
+python -m app.create_admin --username admin --display-name "管理人员"
+python -m app.create_admin --username operator --display-name "运维人员" `
+  --permissions overview,documents,audit
+```
+
+老库升级只需重新执行一次 `python -m app.initdb`：会自动补 `permissions_json` 列，
+并把历史 `admin` / `maintainer` 统一为 `manager`；历史管理员的全量权限会显式写入
+`permissions_json`，升级后登录能力不变。
+
+## 管理端维护能力（Phase 1）
+
+除了知识/文献维护，管理后台现在还提供：
+
+| 能力 | 入口 | 说明 |
+| --- | --- | --- |
+| 运行总览 | 运行总览 | 6 类依赖状态、索引版本、缓存大小、模型状态；模型熔断可手动恢复 |
+| 配置中心 | 系统配置 | 40 项可改/只读配置，按检索/上下文/缓存/模型分组；检索权重、RRF、候选数、切片、模型名/地址可改；切片变更需重建索引 |
+| 问答排查 | 问答排查 | 按问题/状态/可靠性/时间检索回答，详情含完整正文、依据、检索轨迹与接地校验 |
+| 运行日志 | 运行日志 | 进程内最近 1000 条日志，按最低级别和关键词查询；不返回堆栈原文 |
+
+- 配置保存后立即作用到运行中的检索/模型组件；切片参数只影响下一次重建索引，界面会明确提示。
+- 权限复用现有 `overview` / `audit`，不新增权限键，存量账号无需迁移。
+- `qa_answer_records` 新增 `rag_trace_json` / `grounding_json` / `used_model` 三列；老库执行一次 `python -m app.initdb` 即可。
+
 ## 测试
 
 ```powershell
@@ -48,10 +105,19 @@ python -m pytest
 
 `pytest.ini` 已经把`src` 加进 `pythonpath`，不用像启动服务那样手动设环境变量。
 
-当前 25 个测试文件、45 个用例。外部依赖在测试里都换成了假实现或空凭据，
+当前 54 个测试文件、464 个测试函数，共 521 个用例：520 个通过、1 个跳过。外部依赖在测试里都换成了假实现或空凭据，
 所以不需要先启动 Neo4j / MySQL / Milvus 就能跑。唯一会启动真实Milvus Lite
 的用例只写临时目录，验证 dense + BM25 双字段schema 与双路检索，跑完即主动
 释放 server（避免atexit 往已关闭的日志流写）。缓存是进程内实现，也不需要Redis。
+
+跳过的是 `tests/test_e2e_admin_live.py` 的管理端真实环境冒烟测试：它默认不跑，
+需要先设置 `HEALTHCARE_E2E=1` 并启动后端服务（默认 `http://127.0.0.1:8000`），
+只做可逆操作并在结束时清理临时数据。
+
+```powershell
+$env:HEALTHCARE_E2E = "1"
+python -m pytest tests/test_e2e_admin_live.py -q -s
+```
 
 ## 目录结构
 
@@ -76,13 +142,11 @@ Healthcare-back/
 │          ├── infrastructure/ 基础设施层：Neo4j / MySQL / Milvus / 大模型
 │          ├── interfaces/     接口层：HTTP 路由、请求响应模型、映射
 │          └── fallback/       兜底话术（未识别、依据不足等固定文案）
-├── tests/                      单元测试（15 个文件 / 245 个用例）
 ├── sql/schema.sql              建表脚本（由 python -m app.initdb 执行。
-├── docs/                       医学文献语料（16 个 PDF / 去重后 25 篇，RAG 用）
+├── docs/                       文献切片清洗规则等说明文档（语料 PDF 不随库分发）
 ├── models/                     本地向量模型权重（已 gitignore，需自行下载。
-├── milvus_literature.db        文献向量索引（gitignore，由 ingest 生成。
+├── milvus_literature_v3.db    文献向量索引（gitignore，由 ingest 生成。
 ├── milvus_manifest.json        索引清单：模型+ 切片参数 + 文档集合 + 检索schema/权重 + 版本指纹
-├── pytest.ini                  测试配置：把 src 加进 import 路径
 ├── requirements.txt            依赖
 └── .env.example                环境变量模板（复制成 .env 后填值）
 ```
@@ -173,18 +237,18 @@ interfaces  ↓ application  ↓ domain   ↓ infrastructure
 | `DEEPSEEK_API_KEY`                                                               | 大模型密钥，留空则走模板回答                           | 空                                    |
 | `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL`                                           | 只在换成别的 OpenAI 兼容服务时才需要动                  | `https://api.deepseek.com` / `deepseek-chat` |
 | `EMBEDDING_MODEL`                                                                | 向量模型：HF 名字或`models/` 下的本地目录             | `models/bge-small-zh-v1.5`      |
-| `MILVUS_URI` / `MILVUS_COLLECTION` / `RAG_TOP_K`                                 | 向量库位置、集合名、最终保留条数                        | `./milvus_literature.db` / `medical_literature` / `4` |
+| `MILVUS_URI` / `MILVUS_COLLECTION` / `RAG_TOP_K`                                 | 向量库位置、集合名、最终保留条数                        | `./milvus_literature_v3.db` / `medical_literature` / `4` |
 | `RAG_CANDIDATES`                                                                 | 召回候选数（过门槛前先多取几条）                        | `12`                                  |
 | `RAG_MIN_SCORE` / `RAG_SCORE_MARGIN` / `RAG_MIXED_MIN_SCORE` / `RAG_MIXED_LIMIT` | 文献相关性门槛，**必须按语料实测标定*                    | 见下方「文献相关性怎么标定、                       |
 | `RAG_LEXICAL_WEIGHT`                                                             | dense 单路模式下的词法权重；hybrid 模式只作同分微调              | `0.35`                                |
 | `RETRIEVAL_MODE` / `RAG_RETRIEVAL_MODE`                                          | 文献检索方式：`hybrid`=dense 向量 + BM25 稀疏双路融合；`dense`=单路向量 | `hybrid`                              |
 | `RAG_DENSE_WEIGHT` / `RAG_SPARSE_WEIGHT` / `RAG_SPARSE_CANDIDATES`              | 双路融合权重不BM25 单路候选数（权重自动归一化），*值由 recall@k 标定** | `0.7` / `0.3` / `12`                  |
 | `RAG_FUSION` / `RAG_RRF_K`                                                       | 融合算法 `weighted` \| `rrf` 个RRF 常数；RRF 实测不占优，保留备选| `weighted` / `60`                     |
-| `RAG_SPARSE_RESERVE` / `RAG_SPARSE_MIN_SCORE`                                    | BM25 独有命中的保底名额/ 保底块余弦下限（0=不设限）           | `1` / `0.0`                           |
+| `RAG_SPARSE_RESERVE` / `RAG_SPARSE_MIN_SCORE`                                    | BM25 独有命中的保底名额/ 保底块余弦下限（不能低于 0.60）       | `1` / `0.60`                          |
 | `RAG_NEIGHBOR_EXPAND`                                                            | 命中块前后各扩几块（补被切断的上下文） 为关闭）             | `1`                                   |
 | `RAG_CHUNK_SIZE` / `RAG_CHUNK_OVERLAP`                                           | 切片参数，改了必须重新ingest                       | `400` / `80`                          |
 | `RAG_CONTEXT_CHAR_BUDGET` / `RAG_CONTEXT_CHUNK_CHARS` / `RAG_MAX_CHUNKS_PER_DOC`  | 上下文预算：总字数、单块上限、单篇上限                   | `2400` / `600` / `2`                  |
-| `RAG_ALWAYS_RETRIEVE`                                                            | 是否每次提问都检索；`false` 退回「图谱答全就不检索」的旧策留  | `true`                                |
+| `RAG_ALWAYS_RETRIEVE`                                                            | 是否每次提问都检索；`false` = 简单问题（图谱已答全）跳过检索  | `false`                               |
 | `RAG_MANIFEST_PATH`                                                              | 索引清单路径，版本指纹写在这量                       | `./milvus_manifest.json`              |
 | `HF_ENDPOINT`                                                                    | 向量模型下载镜像，国内直进huggingface 会超时            | `https://hf-mirror.com`               |
 | `ENABLE_PERSISTENCE` / `ENABLE_CACHE` / `ENABLE_RAG`                             | 覆盖 yaml 里的能力开关，取值`1/true/yes/on` 为开      | 见yaml                                |
@@ -369,6 +433,7 @@ RAG 相关字段，答错时先看它们。
 | 感冒挂什么科    | 疾病—科室                 |
 | 心内科      | 科室—疾病（科室的默认问法）        |
 | 咳嗽可能是什么疾病| 症状—疾病                 |
+| 口腔溃疡了怎么办   | 症状—处理建议（就诊科室 + 就医时机，不列病名） |
 | 高血压      | 疾病—描述（业务规则 10.2 的默认问法） |
 | 今天天气怎么样  | 未识别 →给出示例问法           |
 
@@ -420,8 +485,8 @@ RAG 相关字段，答错时先看它们。
 
 | 缺口 | 现状 | 补法 |
 | --- | --- | --- |
-| 厂商维度 | 图谱里没有可用的药品→厂商关系，见「数据」一节| 需要一份独立的药品—厂商对照数据|
-| `recommand_eat` 未接 | 4 万条「疾病→可吃食品」闲置，宜吃只查 `do_eat` | 先确认两者是否重复，再在映射里加关系名|
+| 厂商维度 | 图谱里的 `drugs_of` 边全为自指脏数据，查询已强制过滤自指（TC-023）；厂商名可被识别但不作问答主语 | 需要一份独立的药品—厂商对照数据（建 `produced_by`）后再开放「正确厂商」答案 |
+| `recommand_eat` 已接入 | 4 万条「疾病→可吃食品」已与 `do_eat` / `no_eat` 合并用于食品→疾病回答，并区分推荐/限制（TC-020） | 语料再核对重复度即可 |
 | 跨实例去重| single-flight 只在进程内生效| 多实例部署时由部署层加分布式锁|
 | 文献语料偏科 | 26 篇全是专科论文，普通感冒类问题检索不到贴题内容| 补语料后重新 `ingest` 并标定阈值|
 | 无重排模型| 双路融合后没有cross-encoder rerank | 加reranker 会把首字延迟推到秒级；要加就做成可选装饰器，并先有评测集|
@@ -431,6 +496,7 @@ RAG 相关字段，答错时先看它们。
 | 同会话并发写 | `turn_index` 由会话聚合自增，多实例同时写可能撞号 | 结`(conversation_id, turn_index)` 建唯一键后重试，或由部署层加分布式锁|
 | 会话无身份隔离| `operator` 是自由文本，列表未按登录用户过滤 | 接账号体系后换成 `user_id`，`list_recent` 已支持按人过滤|
 | BM25 独有命中受召回侧限制 | 已用 `sparse_reserve=1` 认BM25-only 块绕过余弦门槛（口语改写命中 0.840→.880）；但候选池上界只有 46/50，gold 文档压根没被召回的情况融合参数救不了 | 换更强向量模型/ 调切片/ 表jieba 自定义词典，别再拧权重|
+| 人群类问题主题跑偏 | 已加人群硬约束：检索串拆掉多轮锚点、人群词展开同义词，组装阶段按人群准入文献；「孕妇能吃杏仁吗」不再挂到高血压论文 | 新人群登记在 `intent_rules.POPULATION_ALIASES`；否定语境（「未涉及孕期」）仍可能误命中，需真实语料评测|
 
 ## 复杂问题：图谱+ 文献混合作答
 
@@ -467,15 +533,17 @@ RAG 化之后这两条约束换了落点，*检索每次都做，变的是「文
 **这一节很重要：默认阈值不一定适合你的语料」*
 
 中文文本的余弦相似度普遍偏高——实测发现，与问题完全无关的片段也能拿到 0.45 左右，
-所以照搬英文经验值（0.7 以上）会把所有结果挡掉，由0.35 又什么都挡不住，
+所以照搬英文经验值（0.7 以上）会把所有结果挡掉，由0.35 又什么都挡不住。
+按需求，余弦相似度低于 60% 的资料不计入答案：检索器里有 `MIN_COSINE_SIMILARITY = 0.60`
+硬门槛，配置只能往上调，调低不生效；BM25 保底块和相邻扩展块同样要过这一关。
 相关参数都在 `configs/base.yaml` 的`rag` 下（也可用环境变量覆盖）。
 
 | 参数 | 作用 | 默认 |
 | --- | --- | --- |
 | `candidates` | 召回候选数。先多取几条，过完门槛再截到 `top_k` | 12 |
-| `min_score` | 绝对下限。低于它的片段直接丢（按向量相似度算」| 0.55 |
+| `min_score` | 绝对下限。低于它的片段直接丢（按向量相似度算）| 0.60（硬下限） |
 | `score_margin` | 相对下限。比本轮最高分低出这么多的也丢，避免凑数| 0.10 |
-| `mixed_min_score` | 图谱已有内容时的门槛，比 `min_score` 更严 | 0.60 |
+| `mixed_min_score` | 图谱已有内容时的门槛 | 0.60 |
 | `mixed_limit` | 图谱已有内容时最多留几段文献 | 2 |
 | `lexical_weight` | 词法命中在*排序**里的权重，不参与门槛判断 | 0.35 |
 
@@ -536,15 +604,20 @@ $env:PYTHONPATH = "src"
 python -m app.ingest
 ```
 
-- 26 个PDF（含 1 组内容完全相同的重复文件，按 sha1 去重合25 篇）→1458 个片段，写进 `milvus_literature.db`（Milvus Lite，嵌入式，不用起服务。
-- 切片参数：每段400 字、重只80 字，太短的碎片（<60 字）丢弃，并尽量对齐到句子边界
-- 每块有稳定id（`文件名slug-哈希:序号`），同一份语料重建多次，id 不变——引用和评测集才对得上；
+- 26 个 PDF（含 1 组内容完全相同的重复文件，按 sha1 去重后 25 篇）→ **917 个片段**，写进 `milvus_literature_v3.db`（Milvus Lite，嵌入式，不用起服务）
+- 切片参数：每段 400 字、重叠 80 字，太短的碎片（<60 字）丢弃，并尽量对齐到句子边界
+- 每块有稳定 id（`文件名slug-哈希:序号`），同一份语料重建多次，id 不变——引用和评测集才对得上；
   带哈希是因为清洗后的标题会撞车，按标题取 id 会让同名文献的片段互相覆盖（实测丢过 49 块）
 - 同一篇文献被拷成 `xx.pdf` / `xx (1).pdf` 时只收一份：文件名不同 → 均 id 不同，
-  两份一模一样的片段会同时进索引，互相挤占`top_k`，引用列表里还会出现两条相同出处
-- 参考文献条目、目录页码这类片段会被过滤掉，它们只会挤占召回
-- 建库结束会`flush` + `load`，否则「刚建完索引却搜不到。
-- 建库同时写`milvus_manifest.json`（模型+ 切片参数 + 文档集合 + PDF 文件清单的版本指纹）
+  两份一模一样的片段会同时进索引，互相挤占 `top_k`，引用列表里还会出现两条相同出处
+- **切片清洗统一走 `pdf_cleaner.py`**：按页识别单栏/双栏/表格，双栏按「跨栏块分界、左栏→右栏」重排；
+  删页眉页脚（卷期、刊名、页码、DOI、收稿日期、基金、作者简介、ORCID、跨页接续）；
+  截断参考文献（含无标题的老论文、标题在右栏的排版），保留附录；扫描页 OCR 后走同一套规则
+- 规则版本 `CLEANING_VERSION` 进入切片缓存键和 `milvus_manifest.json` 版本指纹；改规则后必须重建索引。
+  完整规则见 [`docs/文献切片清洗规则.md`](docs/文献切片清洗规则.md)。当前配置指向
+  `milvus_literature_v3.db`；旧 `milvus_literature.db` / `v2` 是未清洗切片的旧库，停服后可删除。
+- 建库结束会 `flush` + `load`，否则「刚建完索引却搜不到」。
+- 建库同时写 `milvus_manifest.json`（模型 + 切片参数 + 文档集合 + PDF 文件清单 + 清洗规则版本的版本指纹）
 - `/health` 会拿清单里的文件清单和`docs/` 现状比对，多出少掉文件时提示
   「有文献未入库，请重新执行python -m app.ingest」——索引能用，但新放进去的那篇检索不到
 - 索引是幂等的：每次先删旧集合再写，重复跑不会积压
@@ -553,7 +626,7 @@ python -m app.ingest
 建库时会打一份体检报告，比「建成功了」有用得多：
 
 ```
-切片体检：5 篇/ 1458 块，平均 357 字（最知60，最长400。
+切片体检：25 篇 / 917 块，平均 342 字（最短 60，最长 400）。
 ```
 
 片段太少说明解析失败；平均长度过短说明切碎了；单篇占比超进40% 会告警，
@@ -711,6 +784,32 @@ DEEPSEEK_MODEL=gpt-4o-mini
 不得引入资料外的数字与剂量、资料不足要直说、不给诊断不开处方。涉及用药和治疗的回答，
 无论谁写的，最后都会补上健康边界提示。
 
+## 访问控制与限流（TC-069）
+
+咨询侧（`/v1/conversations`、`/v1/qa/*`）默认不要求令牌，便于内网 / 本机开发。
+公网或多租户部署时在 `.env` 打开：
+
+```ini
+CONSULT_REQUIRE_AUTH=true
+CONSULT_API_TOKENS=token-a,token-b
+CONSULT_RATE_LIMIT_PER_MINUTE=120   # 0 表示关闭
+```
+
+打开后请求必须带 `X-Consult-Token`，否则 401；同一客户端 IP 超过每分钟上限返回 429
+（进程内滑动窗口，多实例部署需由网关做全局限流）。前端把同一个令牌配到
+`VITE_CONSULT_TOKEN` 即可，SSE 与普通请求都会自动带上。
+
+管理端登录按失败次数限流（默认 5 次 / 60 秒，成功登录清零），超限返回 429。
+
+## 多步问题与知识类型扩展（TC-031 / TC-074）
+
+- 多步问题：带「再 / 然后 / 接着」等第二步标记、且第二步在问饮食时，管道会用
+  第一步（症状→疾病）的结果继续查该疾病的饮食关系，`retrieval.multi_step` 与
+  `retrieval.multi_step_plan` 会如实暴露编排过程。
+- 知识类型：`GET/POST /v1/admin/ontology/labels` 可以在后台注册「疫苗」这类新实体
+  类型（写入 `configs/ontology.json`），注册后立即可建节点、可被实体词典加载，
+  不需要改代码或重启。新类型的问答暂按开放式咨询处理。
+
 ## 健康检查
 
 `GET /health` 返回三档状态：
@@ -721,20 +820,46 @@ DEEPSEEK_MODEL=gpt-4o-mini
 | `degraded` | 增强能力有故障，问答仍可用    |
 | `down`     | 知识图谱不可用，问答主链路无法工作|
 
-只探「真的会用到」的依赖：没开持久化就不会去探 MySQL，避免假告警，
-进程内缓存恒可用、不再连 Redis，因此不在探针列表里。
+只探「真的会用到」的依赖：没开持久化就不会去探 MySQL，避免假告警。
+进程内缓存与模型是 Phase 1 新加的探针：缓存恒可用，模型只读本地熔断状态，
+不会为探活发起真实调用。
 
-当前三项开关全开，会探三项（外加表结构探针），其中*只有知识图谱是硬依赖**。
+当前三项开关全开，会探 6 项，其中**只有知识图谱是硬依赖**；其余任何一项故障都只 `degraded`。
 
 | 依赖 | 属于 | 挂了会怎样 |
 | --- | --- | --- |
-| 知识图谱(Neo4j) | 硬依赖| `down`，问答主链路不可用|
-| 问答记录库MySQL) | `persistence` | `degraded`，问答照常，只是不落库|
-| 表结果MySQL) | `persistence` | 缺表缺列会明确提示执行`python -m app.initdb` |
-| 医学文献(Milvus) | `rag` | `degraded`，只能答图谱内的固定问答，文献补充全部缺常|
+| 知识图谱(Neo4j) | 硬依赖 | `down`，问答主链路不可用 |
+| 问答记录库(MySQL) | `persistence` | `degraded`，问答照常，只是不落库 |
+| 表结构(MySQL) | `persistence` | `degraded`，缺表缺列会提示执行 `python -m app.initdb` |
+| 医学文献(Milvus) | `rag` | `degraded`，只能答图谱内的固定问答，文献补充全部缺失 |
+| 缓存(进程内) | `cache` | 恒可用，无外部依赖 |
+| 大模型(DeepSeek) | `llm` | 未配置时用模板回答；熔断打开时为 `degraded` |
 
 Milvus 探针还会说明当前跑的是哪一版索引、是否具复hybrid（dense + BM25）schema，
 旧索引会提示重新执行 `python -m app.ingest`。
+
+## 问答响应速度
+
+聊天主链路（`POST /v1/conversations/{id}/messages`，SSE）的等待分两段：
+「摆依据」（理解 → 查图谱 → 检索 → 组装）和「模型生成」。两段都不该让用户替
+进程的懒加载买单，所以做了下面这些事。
+
+| 措施 | 落点 | 实测效果 |
+| --- | --- | --- |
+| 启动后台预热 | `main.py` 的 lifespan、`bootstrap.Container.start_warmup()`、`MilvusRetriever.warmup()`、`Neo4jGraphRecall.warmup()`、`DeepSeekGenerator.prepare()` | 进程刚起来时的第一个问题从 **10~18 秒降到 ~0.3 秒**（提前做掉向量模型 7s、jieba 分词器 1s、实体链接索引 0.2s、集合装载、SDK/客户端构造） |
+| 两路图谱并发 | `rag_pipeline.py::_graph_facts` | 精确查询与子图召回从「两次往返相加」变成「取较慢的那个」，单轮少等 10~100 ms |
+| 查询向量 LRU 缓存 + 模型加载锁 | `embedding.py` | 同一检索串不重复编码；预热线程与首个真实请求不会各加载一份 2G 权重 |
+| 预热失败退避重试 | `MilvusRetriever.warmup()` | 开发态 `--reload` 重启时旧进程可能还占着 Milvus Lite 的数据目录锁，预热自动重试，不把这段开销留给第一个问题 |
+
+预热是非阻塞的：`lifespan` 起一个守护线程，启动日志会打「已启动后台预热」
+和「问答链路预热结束：Nms」。失败只打 warning，真实请求照常再试一次。
+
+> 两个开发态注意事项：
+> 1. `uvicorn --reload` 每次改文件都会重启进程，向量模型要重新加载。预热把它挪到了后台，
+>    但改完代码**立刻**提问仍可能等几秒——演示或压测建议不带 `--reload`。
+> 2. Milvus Lite 是**单进程独占**的。同时开两个后端（常见于上次的进程没关）时，
+>    后启动的那个连不上向量库，`/health` 会显示「医学文献(Milvus) 不可用」，文献依据整段消失。
+>    启动前先确认 8000 端口上只有一个本项目进程。
 
 ## 管理端性能
 
@@ -744,11 +869,29 @@ Milvus 探针还会说明当前跑的是哪一版索引、是否具复hybrid（d
 | --- | --- | --- |
 | MySQL 进程内连接池（默认 4 条） | `infrastructure/mysql_client.py` | 鉴权 + 读写流程表 + 写审计不再每条 SQL 新建 TCP 连接；取用时 ping，断线自动重建 |
 | 运行总览探活缓存（默认 15 秒） | `application/operations.py` | 列表页反复刷新不再每次连探 Neo4j / MySQL / Milvus；索引重建后主动失效 |
+| 文献列表服务端分页 + 显式列 | `routes_documents.py`、`application/documents.py`、`document_repository_mysql.py` | `offset/limit` 下推 SQL，不再返回全表与摘要/哈希大字段；`total` 由 `COUNT(*)` 返回 |
+| 向量库文献清单进程内缓存（默认 120 秒） | `document_index_service.py`、`milvus_retriever.py` | `doc_id`/`doc_title` 一次查询、按索引版本缓存；重建索引主动失效 |
+| 关系类型清单缓存（默认 120 秒） | `neo4j_graph_reader.py`、`useKnowledgeCatalog.ts` | 图谱实况页轮询与关系筛选器不再反复执行全库关系类型统计；发布/撤回主动失效 |
+| 图谱实况轮询间隔 15s → 60s | `GraphBrowser.vue` | 后台可见时的 Neo4j 轮询压力降低到 1/4；关系类型在 TTL 内不重复请求 |
+| 节点详情按端点精确查关系 | `AdminNodesView.vue` | 从「拉 200 条关键词结果再本地过滤」改为两次 `source_name`/`target_name` 精确查询（各 50 条上限） |
+| 列表页索引补齐 | `sql/schema.sql`、`sql/neo4j_indexes.cypher`、`initdb.py` | 文献 `status+filename` / `status+year`、变更单 `updated_at` 排序索引；Neo4j 节点 name 索引需手动执行脚本 |
 | 重建索引元数据批量写 | `application/documents.py` | N 篇文献的元数据从 N 次写库变成 1 次 |
 | PDF 切片缓存 + 向量缓存 | `infrastructure/pdf_loader.py`、`embedding.py` | 上传/删除文献后重建索引时，未改动的文献不重复解析、不重复编码 |
 
-`ADMIN_RUNTIME_STATUS_TTL_SECONDS=0` 可关闭探活缓存；`/health` 公共接口不受影响，永远实时探活。
+`ADMIN_RUNTIME_STATUS_TTL_SECONDS=0` 可关闭探活缓存；`ADMIN_LIST_CACHE_TTL_SECONDS=0` 可关闭文献清单/关系类型缓存。`/health` 公共接口不受影响，永远实时探活。
 管理端会话解析仍每次查库——这是撤销即时生效的安全边界，未做进程内缓存。
+
+### 性能优化目标与验收
+
+| 指标 | 优化前 | 目标 |
+| --- | --- | --- |
+| 文献管理首屏接口 P95 | 全表 MySQL + 全量 Milvus 查询 | ≤ 300 ms（20 条/页） |
+| 文献列表响应体 | 全量文献含摘要/哈希 | ≤ 20 KB/页（20 条） |
+| 图谱节点/关系列表首屏 P95 | 每次 COUNT + 分页两条 Cypher | ≤ 500 ms（20 条/页） |
+| 图谱实况后台轮询 QPS | 3 请求 / 15 秒 / 页面 | ≤ 2 请求 / 60 秒 / 页面 |
+| 节点详情关系查询响应体 | 200 条关键词候选 | ≤ 100 条端点精确匹配 |
+
+升级已有库后执行 `python -m app.initdb` 补 MySQL 索引；Neo4j 索引执行 `cypher-shell -u neo4j -p <password> -d neo4j -f sql/neo4j_indexes.cypher`（幂等）。
 
 ## 排查：端口上跑的到底是不是本项目
 
@@ -761,7 +904,7 @@ curl http://127.0.0.1:8000/health
 
 | 返回 | 是谁 |
 | --- | --- |
-| `{"service":"杏林大健康AI 问答系统","dependencies":[...]}` | 本项目|
+| `{"service":"素.问AI 问答系统","dependencies":[...]}` | 本项目|
 | `{"status":"ok","service":"qa"}` | 旧版原型，与本项目无关|
 
 再看路由（`curl http://127.0.0.1:8000/openapi.json`）：本项目只有
@@ -790,6 +933,11 @@ taskkill /PID <pid> /F            # 确认无用后结束
 
 - **知识图谱（Neo4j `health`，*：疾病/ 症状 / 药品 / 食品 / 检查/ 科室 / 厂商
   七类实体：0 种关系，覆盖需求文档第 9 章的 18 类固定问答。
+  另外两类需求未列出的问答：药品—厂商、症状—处理建议（`症状 --has_symptom--> 疾病 --belongs_to--> 科室`，
+  回答「XX 了怎么办」。它不是单字段查询，而是组合作答；图谱的疾病名只用来推导科室，
+  正文只给「挂什么科 + 什么时候必须去」≤4 个就诊科室，不铺病名清单）。
+  「什么时候该就医」不写在模板里，单独放在 `domain/service/red_flags.py` 的一张可审校小表：
+  口腔溃疡能说「超过两周不愈合」，其它症状只给不含数字的通用提醒。
 - **问答记录（MySQL `healthcare.qa_answer_records`，*：一问一答+ 依据。
 - **医学文献（`docs/*.pdf`，*：RAG 语料，需先切片向量化才能检索。
 
@@ -832,14 +980,14 @@ DDL 是需要人知情并担责的操作，藏在服务启动里，指向了错�
 | --- | --- | --- | --- |
 | `recommand_drug` | 59468 | 疾病 →药品 | 用（不`command_drug` 合并算「荐药」） |
 | `has_symptom` | 54719 | 疾病 →症状 | 用，正反两个方向都查 |
-| `recommand_eat` | 40236 | 疾病 →食品 | **未使用*，见下方说明 |
+| `recommand_eat` | 40236 | 疾病 →食品 | 已使用（与 `do_eat` 合并为推荐侧，TC-020） |
 | `need_check` | 39425 | 疾病 →检查| 用，两个方向都查 |
 | `no_eat` | 22248 | 疾病 →食品 | 用（忌吃」|
 | `do_eat` | 22239 | 疾病 →食品 | 用（宜吃」|
 | `command_drug` | 14649 | 疾病 →药品 | 用|
 | `acompany_with` | 12029 | 疾病 →疾病 | 用（并发症） |
 | `belongs_to` | 8807 | 疾病 →科室 | 用，两个方向都查 |
-| `drugs_of` | 251 | 药品 →厂商 | 不用，数据是坏的 |
+| `drugs_of` | 251 | 药品 →厂商 | 查询已过滤自指（`t.name <> g.name`），脏数据不再进入答案 |
 
 > **`recommand_eat` 还没接*：它和`do_eat` 同为「疾病→可吃食品」，边数还更复
 > ） 个vs 2.2 万）。目前「宜吃」只查`do_eat`。两条的关系是不是重复、该并列还是该取并集。

@@ -47,6 +47,10 @@ CREATE TABLE IF NOT EXISTS `healthcare`.`qa_answer_records` (
   `reliability`   VARCHAR(20)  NOT NULL                  COMMENT 'supported / partial / insufficient',
   `notice`        VARCHAR(512) NOT NULL DEFAULT ''       COMMENT '对咨询人员的提示语',
   `evidence_json` JSON         NULL                      COMMENT '依据列表（知识图谱 / 文献）',
+  `evidence_total` INT         NULL                      COMMENT '知识图谱真实命中总数；大于依据条数表示被截断',
+  `rag_trace_json` JSON        NULL                      COMMENT '检索执行轨迹：命中数、最高分、索引版本、降级原因',
+  `grounding_json` JSON        NULL                      COMMENT '接地校验结论：引用越界、数值溯源、字面重合',
+  `used_model`    TINYINT(1)   NOT NULL DEFAULT 0        COMMENT '正文是否由模型生成（0=模板）',
   `operator`      VARCHAR(64)  NULL                      COMMENT '提问的咨询人员',
   `created_at`    DATETIME     NOT NULL                  COMMENT '创建时间',
   PRIMARY KEY (`answer_id`),
@@ -69,17 +73,19 @@ CREATE TABLE IF NOT EXISTS `healthcare`.`qa_answer_records` (
 --   management_audit_logs         管理操作审计
 
 CREATE TABLE IF NOT EXISTS `healthcare`.`management_admins` (
-  `admin_id`      VARCHAR(64)  NOT NULL                  COMMENT '管理员标识（应用生成）',
+  `admin_id`      VARCHAR(64)  NOT NULL                  COMMENT '管理人员标识（应用生成）',
   `username`      VARCHAR(64)  NOT NULL                  COMMENT '登录用户名，统一小写保存',
   `display_name`  VARCHAR(64)  NOT NULL DEFAULT ''       COMMENT '界面展示名',
-  `role`          VARCHAR(32)  NOT NULL DEFAULT 'admin'  COMMENT '角色，当前只有 admin',
+  `role`          VARCHAR(32)  NOT NULL DEFAULT 'manager' COMMENT '角色：manager（统一管理人员）',
+  `permissions_json` JSON      NULL                      COMMENT '功能权限键数组，所有账号均按此生效',
   `password_hash` VARCHAR(255) NOT NULL                  COMMENT 'PBKDF2 密码哈希，不存明文',
   `is_active`     TINYINT(1)   NOT NULL DEFAULT 1        COMMENT '是否启用，停用后旧会话立即失效',
   `created_at`    DATETIME     NOT NULL                  COMMENT '创建时间',
   `updated_at`    DATETIME     NOT NULL                  COMMENT '最近修改时间',
   `last_login_at` DATETIME     NULL                      COMMENT '最近登录时间',
   PRIMARY KEY (`admin_id`),
-  UNIQUE KEY `uk_username` (`username`)
+  UNIQUE KEY `uk_username` (`username`),
+  KEY `idx_admin_role_active` (`role`, `is_active`)
 ) ENGINE=InnoDB
   DEFAULT CHARSET=utf8mb4
   COLLATE=utf8mb4_unicode_ci
@@ -118,21 +124,113 @@ CREATE TABLE IF NOT EXISTS `healthcare`.`management_knowledge_changes` (
 ) ENGINE=InnoDB
   DEFAULT CHARSET=utf8mb4
   COLLATE=utf8mb4_unicode_ci
-  COMMENT='管理后台：知识变更单（非事实源，发布后写 Neo4j）';
+  COMMENT='管理后台：旧版合并知识变更单（保留存量数据，已拆分为节点/关系两张表）';
 
-CREATE TABLE IF NOT EXISTS `healthcare`.`management_documents` (
-  `filename`      VARCHAR(255) NOT NULL                  COMMENT 'docs/ 下的文件名',
-  `size_bytes`    BIGINT       NOT NULL DEFAULT 0        COMMENT '文件大小',
-  `uploaded_by`   VARCHAR(64)  NOT NULL DEFAULT 'admin'  COMMENT '上传人',
-  `chunks`        INT          NOT NULL DEFAULT 0        COMMENT '最近一次索引的切片数',
-  `index_version` VARCHAR(32)  NOT NULL DEFAULT ''       COMMENT '最近一次索引版本',
-  `created_at`    DATETIME     NOT NULL                  COMMENT '上传时间',
-  `updated_at`    DATETIME     NOT NULL                  COMMENT '最近索引时间',
-  PRIMARY KEY (`filename`)
+CREATE TABLE IF NOT EXISTS `healthcare`.`management_node_changes` (
+  `change_id`       VARCHAR(64)  NOT NULL                  COMMENT '节点变更单标识（应用生成）',
+  `label`           VARCHAR(32)  NOT NULL                  COMMENT '节点标签，白名单内',
+  `name`            VARCHAR(128) NOT NULL                  COMMENT '节点名称',
+  `properties_json` JSON         NOT NULL                  COMMENT '节点属性，写入 Neo4j 前经白名单校验',
+  `status`          VARCHAR(20)  NOT NULL DEFAULT 'draft' COMMENT 'draft/pending_review/approved/published/rejected',
+  `review_note`     VARCHAR(512) NOT NULL DEFAULT ''       COMMENT '审核意见或驳回原因',
+  `created_by`      VARCHAR(64)  NOT NULL DEFAULT 'admin' COMMENT '创建人',
+  `published_at`    DATETIME     NULL                      COMMENT '发布时间，未发布为空',
+  `created_at`      DATETIME     NOT NULL                  COMMENT '创建时间',
+  `updated_at`      DATETIME     NOT NULL                  COMMENT '最近修改时间',
+  PRIMARY KEY (`change_id`),
+  KEY `idx_node_status` (`status`, `updated_at`),
+  KEY `idx_node_name` (`label`, `name`),
+  KEY `idx_node_updated` (`updated_at`, `change_id`)
 ) ENGINE=InnoDB
   DEFAULT CHARSET=utf8mb4
   COLLATE=utf8mb4_unicode_ci
-  COMMENT='管理后台：文献上传元数据（文件本身在 docs/）';
+  COMMENT='节点管理子模块：节点变更单（非事实源，发布后写 Neo4j）';
+
+CREATE TABLE IF NOT EXISTS `healthcare`.`management_relation_changes` (
+  `change_id`     VARCHAR(64)  NOT NULL                  COMMENT '关系变更单标识（应用生成）',
+  `source_label`  VARCHAR(32)  NOT NULL                  COMMENT '源节点标签，白名单内',
+  `source_name`   VARCHAR(128) NOT NULL                  COMMENT '源节点名称',
+  `relation_type` VARCHAR(64)  NOT NULL                  COMMENT '关系类型，白名单内',
+  `target_label`  VARCHAR(32)  NOT NULL                  COMMENT '目标节点标签，由关系类型确定',
+  `target_name`   VARCHAR(128) NOT NULL                  COMMENT '目标节点名称',
+  `status`        VARCHAR(20)  NOT NULL DEFAULT 'draft' COMMENT 'draft/pending_review/approved/published/rejected',
+  `review_note`   VARCHAR(512) NOT NULL DEFAULT ''       COMMENT '审核意见或驳回原因',
+  `created_by`    VARCHAR(64)  NOT NULL DEFAULT 'admin' COMMENT '创建人',
+  `published_at`  DATETIME     NULL                      COMMENT '发布时间，未发布为空',
+  `created_at`    DATETIME     NOT NULL                  COMMENT '创建时间',
+  `updated_at`    DATETIME     NOT NULL                  COMMENT '最近修改时间',
+  PRIMARY KEY (`change_id`),
+  KEY `idx_relation_status` (`status`, `updated_at`),
+  KEY `idx_relation_source` (`source_label`, `source_name`, `relation_type`),
+  KEY `idx_relation_target` (`target_label`, `target_name`),
+  KEY `idx_relation_updated` (`updated_at`, `change_id`)
+) ENGINE=InnoDB
+  DEFAULT CHARSET=utf8mb4
+  COLLATE=utf8mb4_unicode_ci
+  COMMENT='关系管理子模块：关系变更单（非事实源，发布后写 Neo4j）';
+
+CREATE TABLE IF NOT EXISTS `healthcare`.`management_documents` (
+  `doc_id`         VARCHAR(64)  NOT NULL DEFAULT ''       COMMENT '文献标识（文件名 slug + 哈希），与向量库 doc_id 一致',
+  `filename`       VARCHAR(255) NOT NULL                  COMMENT 'docs/ 下的文件名',
+  `title`          VARCHAR(512) NOT NULL DEFAULT ''       COMMENT '文献标题（PDF 元数据或首页推断）',
+  `authors`        VARCHAR(1024) NOT NULL DEFAULT ''      COMMENT '作者，多个以分号分隔',
+  `publish_year`   SMALLINT UNSIGNED NOT NULL DEFAULT 0   COMMENT '发表年份，未知为 0',
+  `abstract`       TEXT         NULL                      COMMENT '摘要',
+  `doi`            VARCHAR(128) NOT NULL DEFAULT ''       COMMENT 'DOI',
+  `content_hash`   CHAR(64)     NOT NULL DEFAULT ''       COMMENT '文件正文 SHA256，用于一致性核对',
+  `size_bytes`     BIGINT       NOT NULL DEFAULT 0        COMMENT '文件大小',
+  `uploaded_by`    VARCHAR(64)  NOT NULL DEFAULT 'admin'  COMMENT '上传人',
+  `chunks`         INT          NOT NULL DEFAULT 0        COMMENT '该文献最近一次索引的切片数',
+  `index_version`  VARCHAR(32)  NOT NULL DEFAULT ''       COMMENT '最近一次索引版本',
+  `status`         VARCHAR(16)  NOT NULL DEFAULT 'active' COMMENT '状态：active / deleted',
+  `created_at`     DATETIME     NOT NULL                  COMMENT '上传时间',
+  `updated_at`     DATETIME     NOT NULL                  COMMENT '最近索引时间',
+  PRIMARY KEY (`filename`),
+  KEY `idx_doc_id` (`doc_id`),
+  KEY `idx_title` (`title`),
+  KEY `idx_publish_year` (`publish_year`),
+  KEY `idx_index_version` (`index_version`),
+  KEY `idx_doc_status_filename` (`status`, `filename`),
+  KEY `idx_doc_status_year` (`status`, `publish_year`, `filename`)
+) ENGINE=InnoDB
+  DEFAULT CHARSET=utf8mb4
+  COLLATE=utf8mb4_unicode_ci
+  COMMENT='管理后台：文献元数据事实源（文件本身在 docs/）';
+
+CREATE TABLE IF NOT EXISTS `healthcare`.`management_document_chunks` (
+  `chunk_id`      VARCHAR(64)  NOT NULL                  COMMENT '块标识，与 Milvus 主键 id 一致',
+  `doc_id`        VARCHAR(64)  NOT NULL                  COMMENT '文献标识',
+  `filename`      VARCHAR(255) NOT NULL                  COMMENT 'docs/ 下的文件名',
+  `chunk_seq`     INT          NOT NULL                  COMMENT '切片序号，从 0 开始',
+  `page`          INT          NOT NULL DEFAULT 0        COMMENT '原 PDF 页码，从 1 开始',
+  `text_hash`     CHAR(64)     NOT NULL DEFAULT ''       COMMENT '切片正文 SHA256，用于核对向量内容',
+  `index_version` VARCHAR(32)  NOT NULL DEFAULT ''       COMMENT '所属索引版本',
+  `created_at`    DATETIME     NOT NULL                  COMMENT '写入时间',
+  PRIMARY KEY (`chunk_id`),
+  KEY `idx_chunk_doc` (`doc_id`, `chunk_seq`),
+  KEY `idx_chunk_version` (`index_version`)
+) ENGINE=InnoDB
+  DEFAULT CHARSET=utf8mb4
+  COLLATE=utf8mb4_unicode_ci
+  COMMENT='管理后台：MySQL 元数据与 Milvus 向量记录的切片映射';
+
+CREATE TABLE IF NOT EXISTS `healthcare`.`management_index_versions` (
+  `version`            VARCHAR(32)  NOT NULL             COMMENT '索引版本指纹',
+  `embedding_model`    VARCHAR(256) NOT NULL DEFAULT ''  COMMENT '向量模型',
+  `chunk_size`         INT          NOT NULL DEFAULT 0   COMMENT '切片长度',
+  `chunk_overlap`      INT          NOT NULL DEFAULT 0   COMMENT '切片重叠',
+  `total_chunks`       INT          NOT NULL DEFAULT 0   COMMENT '切片总数',
+  `total_documents`    INT          NOT NULL DEFAULT 0   COMMENT '文献总数',
+  `schema_fingerprint` VARCHAR(256) NOT NULL DEFAULT ''  COMMENT '检索 schema 指纹',
+  `is_active`          TINYINT(1)   NOT NULL DEFAULT 0   COMMENT '是否当前生效版本',
+  `built_at`           VARCHAR(32)  NOT NULL DEFAULT ''  COMMENT '构建时间（ISO 字符串）',
+  `created_at`         DATETIME     NOT NULL             COMMENT '记录时间',
+  PRIMARY KEY (`version`),
+  KEY `idx_active_version` (`is_active`)
+) ENGINE=InnoDB
+  DEFAULT CHARSET=utf8mb4
+  COLLATE=utf8mb4_unicode_ci
+  COMMENT='管理后台：索引版本指纹，与 milvus_manifest.json 对应';
 
 CREATE TABLE IF NOT EXISTS `healthcare`.`management_config_overrides` (
   `config_key`    VARCHAR(80)  NOT NULL                  COMMENT '允许覆盖的配置键',
@@ -143,7 +241,7 @@ CREATE TABLE IF NOT EXISTS `healthcare`.`management_config_overrides` (
 ) ENGINE=InnoDB
   DEFAULT CHARSET=utf8mb4
   COLLATE=utf8mb4_unicode_ci
-  COMMENT='管理后台：配置覆盖项（下次启动生效）';
+  COMMENT='管理后台：配置覆盖项（保存后立即生效，重启后继续生效）';
 
 CREATE TABLE IF NOT EXISTS `healthcare`.`management_audit_logs` (
   `log_id`        VARCHAR(64)  NOT NULL                  COMMENT '审计标识（应用生成）',

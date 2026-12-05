@@ -17,10 +17,10 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.contexts.consultation.domain.model.evidence import Evidence, EvidenceBundle
-from app.contexts.consultation.domain.model.retrieval import Citation
+from app.contexts.consultation.domain.model.retrieval import Citation, TopicConstraint
 
 # 单条依据最多进上下文多少字。医学段落动辄上千字，整段塞进去只会挤掉别的证据；
 # 600 字足够覆盖一个完整论述（结论 + 依据 + 例外）。
@@ -42,6 +42,9 @@ class AssembledContext:
     graph_count: int = 0
     literature_count: int = 0
     dropped: int = 0  # 因预算/去重被丢掉的块数，用于评测与调参
+    # 图谱里真正命中的总条数（不是进入上下文的条数）。列表型问题常常只展示
+    # 前 N 条，回答里的「另有 N 项未列出」和前端「查看更多」都靠它算。
+    total: int | None = None
 
     def __bool__(self) -> bool:
         return bool(self.evidence)
@@ -58,8 +61,18 @@ class AssembledContext:
     def unverified_count(self) -> int:
         return sum(1 for item in self.evidence if not item.verified)
 
+    @property
+    def known_total(self) -> int:
+        """展示时用的总数：没记就按当前上下文条数算。"""
+        return self.total if self.total is not None else len(self.evidence)
+
+    @property
+    def hidden_count(self) -> int:
+        """被截断、没有进入上下文的条数。>0 时回答必须提示「另有 N 项」。"""
+        return max(0, self.known_total - len(self.evidence))
+
     def to_bundle(self) -> EvidenceBundle:
-        return EvidenceBundle(items=list(self.evidence))
+        return EvidenceBundle(items=list(self.evidence), total=self.total)
 
     def evidence_text(self) -> str:
         """把上下文拼成纯文本，供接地校验比对用。"""
@@ -84,22 +97,65 @@ class ContextAssembler:
     def __init__(self, budget: ContextBudget | None = None) -> None:
         self._budget = budget or ContextBudget()
 
+    @property
+    def max_graph_items(self) -> int:
+        """图谱事实进入上下文的条数上限（管理端可调）。"""
+        return self._budget.max_graph_items
+
+    def configure(
+        self,
+        *,
+        max_literature_items: int | None = None,
+        char_budget: int | None = None,
+        chunk_chars: int | None = None,
+        max_chunks_per_doc: int | None = None,
+    ) -> None:
+        """管理端修改检索/上下文参数后同步预算，避免仍按旧值截断。"""
+        updates = {}
+        if max_literature_items is not None:
+            updates["max_literature_items"] = max(0, int(max_literature_items))
+        if char_budget is not None:
+            updates["char_budget"] = max(100, int(char_budget))
+        if chunk_chars is not None:
+            updates["chunk_chars"] = max(50, int(chunk_chars))
+        if max_chunks_per_doc is not None:
+            updates["max_chunks_per_doc"] = max(1, int(max_chunks_per_doc))
+        if updates:
+            self._budget = replace(self._budget, **updates)
+
     def assemble(
         self,
         graph: EvidenceBundle | None = None,
         chunks: tuple[Evidence, ...] | list[Evidence] = (),
+        *,
+        constraint: TopicConstraint | None = None,
+        graph_item_limit: int | None = None,
     ) -> AssembledContext:
+        """把图谱事实和文献块合成一份带编号的上下文。
+
+        graph_item_limit 临时抬高图谱事实的条数上限：多步问题的第二步依据
+        （查到的饮食）必须留在上下文里，否则模型看不到它，只能回答
+        「现有资料没有饮食建议」，多步白跑（见 rag_pipeline 的 _graph_item_limit）。
+        """
         budget = self._budget
         selected: list[Evidence] = []
         seen: set[str] = set()
         used = 0
         dropped = 0
+        constraint = constraint or TopicConstraint()
 
         # ---- 1. 图谱事实优先：它已核验、篇幅小、且是用户问题的主语
         graph_items = list(graph.items) if graph else []
-        if len(graph_items) > budget.max_graph_items:
-            dropped += len(graph_items) - budget.max_graph_items
-            graph_items = graph_items[: budget.max_graph_items]
+        # 命中总数在截断前就取走：它描述的是图谱真实命中，不是进入上下文的条数。
+        graph_total = graph.known_total if graph_items else None
+        graph_limit = (
+            budget.max_graph_items
+            if graph_item_limit is None
+            else max(1, int(graph_item_limit))
+        )
+        if len(graph_items) > graph_limit:
+            dropped += len(graph_items) - graph_limit
+            graph_items = graph_items[:graph_limit]
 
         for item in graph_items:
             key = _fingerprint(item.title, item.summary)
@@ -116,12 +172,13 @@ class ContextAssembler:
 
         graph_count = len(selected)
 
-        # ---- 2. 文献按分数降序：分高的先占预算，分低的自然被截掉
-        ranked = sorted(
-            (item for item in chunks if item.score >= budget.min_literature_score),
-            key=lambda item: item.score,
-            reverse=True,
-        )
+        # ---- 2. 文献先过主题准入，再按分数降序。
+        # 分数只决定「多贴题」，不能决定「是不是同一件事」；没有人群限定的论文
+        # 哪怕分数最高，也不能因为语料偏科就混进孕期饮食问题的依据里。
+        eligible = [item for item in chunks if item.score >= budget.min_literature_score]
+        on_topic = [item for item in eligible if constraint.matches(item.title, item.summary)]
+        dropped += len(eligible) - len(on_topic)
+        ranked = sorted(on_topic, key=lambda item: item.score, reverse=True)
 
         per_doc: dict[str, int] = {}
         literature_count = 0
@@ -163,6 +220,7 @@ class ContextAssembler:
             graph_count=graph_count,
             literature_count=literature_count,
             dropped=dropped,
+            total=graph_total,
         )
 
 
@@ -170,19 +228,15 @@ class ContextAssembler:
 # 内部
 # --------------------------------------------------------------------------- #
 def _as_verified(item: Evidence) -> Evidence:
-    """图谱依据一律标记为已核验，并补上来源（老代码里有些地方没填）。"""
+    """图谱依据一律标记为已核验，并补上来源（老代码里有些地方没填）。
+
+    用 replace 而不是新建 Evidence：逐字段重建会把 note 悄悄丢掉。
+    note 上挂的是「这条依据属于谁」的补充说明（多步编排的疾病归属、
+    疾病→用药的生产厂商），丢了正文就再也对不上依据。
+    """
     if item.verified and item.source:
         return item
-    return Evidence(
-        kind=item.kind,
-        title=item.title,
-        summary=item.summary,
-        source=item.source or "知识图谱",
-        chunk_id=item.chunk_id,
-        page=item.page,
-        score=item.score,
-        verified=True,
-    )
+    return replace(item, verified=True, source=item.source or "知识图谱")
 
 
 def _trim(item: Evidence, limit: int) -> Evidence:

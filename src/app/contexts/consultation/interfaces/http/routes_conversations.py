@@ -27,7 +27,7 @@ import json
 import logging
 from typing import Iterator
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.contexts.consultation.application.chat_turn import ChatEvent
@@ -45,10 +45,16 @@ from app.contexts.consultation.interfaces.http.schemas import (
     RenameConversationRequest,
     SendMessageRequest,
 )
+from app.contexts.consultation.interfaces.http.security import require_consult_access
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/conversations", tags=["智能助手"])
+router = APIRouter(
+    prefix="/conversations",
+    tags=["智能助手"],
+    # 会话 / 问答是公网可达的入口：统一令牌校验 + 按 IP 限流（TC-069）。
+    dependencies=[Depends(require_consult_access)],
+)
 
 SSE_HEADERS = {
     "Cache-Control": "no-cache",
@@ -80,18 +86,25 @@ def create_conversation(payload: CreateConversationRequest, request: Request) ->
     "",
     response_model=ConversationList,
     summary="会话列表",
-    description="按最近活动倒序，可按发起人过滤。",
+    description="按最近活动倒序，支持按发起人过滤、关键词模糊查询与服务端分页。",
 )
 def list_conversations(
     request: Request,
-    limit: int = Query(default=30, ge=1, le=100),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, description="跳过条数"),
     operator: str = Query(default="", max_length=64),
+    keyword: str = Query(default="", max_length=120, description="标题 / 最近一问"),
 ) -> ConversationList:
     container = request.app.state.container
-    items = container.list_conversations.execute(
-        limit=limit, operator=operator
+    use_case = container.list_conversations
+    items = use_case.execute(
+        limit=limit, operator=operator, keyword=keyword, offset=offset
     )
-    return ConversationList(total=len(items), items=[to_conversation_summary(i) for i in items])
+    total = use_case.count(operator=operator, keyword=keyword)
+    return ConversationList(
+        total=max(total, len(items)),
+        items=[to_conversation_summary(i) for i in items],
+    )
 
 
 @router.get(
@@ -102,7 +115,14 @@ def list_conversations(
 )
 def get_conversation(conversation_id: str, request: Request) -> ConversationDetail:
     container = request.app.state.container
-    return to_conversation_detail(container.get_conversation.execute(conversation_id))
+    detail = container.get_conversation.execute(conversation_id)
+    # 「另有 N 项」要在展示前核对还能不能取到：历史记录的总数是快照，图谱会变。
+    # 取不到就把这个入口收掉，而不是等用户点了才告诉他「没有了」。
+    expand = getattr(container, "expand_answer_evidence", None)
+    return to_conversation_detail(
+        detail,
+        truncation_verifier=expand.has_more if expand is not None else None,
+    )
 
 
 @router.patch(
@@ -235,6 +255,8 @@ def _encode(event: ChatEvent) -> tuple[str, dict]:
         return "meta", {
             "answer_id": data["answer_id"],
             "evidence": [item.model_dump() for item in to_stream_evidence(data["evidence"])],
+            "evidence_total": data.get("evidence_total", len(data["evidence"])),
+            "evidence_truncated": data.get("evidence_truncated", False),
             "retrieval": data["retrieval"],
             "reliability": data["reliability"],
         }

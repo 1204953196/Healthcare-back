@@ -4,21 +4,36 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Header, Request, Response
 
 from app.contexts.management.domain.model.admin import AdminIdentity
+from app.contexts.management.domain.service.permissions import (
+    ROLE_LABEL,
+    effective_permissions,
+    normalize_role,
+)
 from app.contexts.management.interfaces.http.auth import require_admin, require_management_storage
 from app.contexts.management.interfaces.http.schemas import (
     AdminLoginRequest,
     AdminLoginResponse,
     AdminProfile,
 )
+from app.shared.ratelimit import RateLimitExceededError
 
 router = APIRouter(prefix="/auth", tags=["管理后台"])
 
 
+def _client_key(request: Request) -> str:
+    """登录限流用的客户端标识：取直连 IP，不信任可伪造的转发头。"""
+    client = getattr(request, "client", None)
+    return getattr(client, "host", "") or "unknown"
+
+
 def _profile(identity: AdminIdentity) -> AdminProfile:
     return AdminProfile(
+        admin_id=identity.admin_id,
         username=identity.username,
-        role=identity.role,
+        role=normalize_role(identity.role),
+        role_label=ROLE_LABEL,
         display_name=identity.display_name,
+        permissions=list(effective_permissions(identity.role, identity.permissions)),
     )
 
 
@@ -30,7 +45,17 @@ def _profile(identity: AdminIdentity) -> AdminProfile:
     dependencies=[Depends(require_management_storage)],
 )
 def login(payload: AdminLoginRequest, request: Request) -> AdminLoginResponse:
-    result = request.app.state.container.mgmt_login.execute(payload.username, payload.password)
+    container = request.app.state.container
+    # 登录失败频控（TC-069）：窗口内失败次数达到上限后直接 429，
+    # 不再验密码——否则暴力尝试仍能持续消耗数据库与哈希开销。
+    limiter = getattr(container, "login_limiter", None)
+    key = _client_key(request)
+    if limiter is not None and not limiter.allow(key):
+        raise RateLimitExceededError()
+
+    result = container.mgmt_login.execute(payload.username, payload.password)
+    if limiter is not None:
+        limiter.reset(key)  # 成功登录后失败计数归零
     return AdminLoginResponse(
         token=result.token,
         expires_at=result.expires_at,

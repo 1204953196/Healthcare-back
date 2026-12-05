@@ -17,9 +17,11 @@ from app.contexts.consultation.infrastructure.neo4j_client import Neo4jClient
 
 logger = logging.getLogger(__name__)
 
-# 图谱里的标签 → 领域对象（主语词典）。厂商（Producer）不在此列：
-# 厂商只作为「某药有哪些厂家」的答案出现，不作问答主语，所以不加载进主语词典——
-# 否则「北京京丰卡托普利片」这类拼名会被误认成主语。见 question_classifier 的 DRUG_TO_PRODUCER。
+# 图谱里的标签 → 领域对象（主语词典）。
+# 厂商也加载进来，但**只作为可识别对象**：分类器把它排除在主语之外
+# （question_classifier.UNSUPPORTED_OBJECTS），问答仍以药品为主语查「药品→厂商」。
+# 这样「多类实体识别」能覆盖厂商（TC-006），又不会让「北京京丰卡托普利片」
+# 这类拼名被误当成问答主语。
 LABELS: dict[str, HealthObject] = {
     "Disease": HealthObject.DISEASE,
     "Symptom": HealthObject.SYMPTOM,
@@ -27,6 +29,7 @@ LABELS: dict[str, HealthObject] = {
     "Food": HealthObject.FOOD,
     "Check": HealthObject.CHECK,
     "Department": HealthObject.DEPARTMENT,
+    "Producer": HealthObject.PRODUCER,
 }
 
 # 药品名带剂型，用户口语只说主成分（「阿莫西林」而不是「阿莫西林胶囊」）。
@@ -84,8 +87,11 @@ EXCLUDED_DEPARTMENTS: frozenset[str] = frozenset(
 
 
 class Neo4jEntityDictionary:
-    def __init__(self, client: Neo4jClient) -> None:
+    def __init__(self, client: Neo4jClient, extra_labels: tuple[str, ...] = ()) -> None:
         self._client = client
+        # 后台注册的自定义实体类型（如「疫苗」）。它们没有固定的领域对象，
+        # 统一归到 HealthObject.OTHER，按开放式咨询处理（TC-074）。
+        self._extra_labels = tuple(label for label in extra_labels if label)
         self._cached: EntityDictionary | None = None
 
     def load(self) -> EntityDictionary:
@@ -102,6 +108,14 @@ class Neo4jEntityDictionary:
                 aliases = _dose_form_aliases(names)
                 if aliases:
                     aliases_by_object[object_type] = aliases
+
+        custom: list[str] = []
+        for label in self._extra_labels:
+            if label in LABELS:
+                continue
+            custom.extend(self._load_label(label))
+        if custom:
+            names_by_object[HealthObject.OTHER] = tuple(dict.fromkeys(custom))
 
         self._cached = EntityDictionary(
             names_by_object=names_by_object,

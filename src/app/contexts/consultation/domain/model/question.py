@@ -32,7 +32,7 @@ class Question:
         cleaned = self._clean(self.text)
 
         if not cleaned:
-            raise InvalidQuestionError("请先输入要咨询的问题。")
+            raise InvalidQuestionError("请输入问题。")
         if len(cleaned) > MAX_LENGTH:
             raise InvalidQuestionError(f"问题太长了，请控制在 {MAX_LENGTH} 字以内。")
 

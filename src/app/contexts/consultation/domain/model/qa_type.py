@@ -2,7 +2,9 @@
 
 需求文档第 9 章定义了 18 类固定问答。这里把它们落成枚举，每类都标明
 「以什么为主语查什么」，这样上层不用再背字符串。
-（另加一类「药品—厂商」：需求未列入 18 类，但图谱补上药品→厂商归属关系后即可作答。）
+另加两类需求未列出的：
+  - 「药品—厂商」：图谱补上药品→厂商归属关系后即可作答；
+  - 「症状—处理建议」：用户问「XX 了怎么办」时的组合作答（疾病清单 + 就诊科室）。
 
 注意：这里不出现任何 Cypher、关系名、表名。图谱长什么样属于基础设施层的事，
 领域只负责说清「我要查什么」。
@@ -23,6 +25,9 @@ class HealthObject(str, Enum):
     CHECK = "检查项目"
     DEPARTMENT = "科室"
     PRODUCER = "药品厂商"
+    # 后台注册的自定义实体类型（如「疫苗」）统一落到这里：能识别、能进检索，
+    # 但暂时没有固定问答映射，按开放式咨询处理（TC-074）。
+    OTHER = "其他实体"
 
 
 class QaType(str, Enum):
@@ -60,6 +65,13 @@ class QaType(str, Enum):
 
     # —— 反向：症状指向疾病 (1 类) ——
     SYMPTOM_TO_DISEASE = "症状—疾病"
+
+    # —— 症状视角：处理建议 (1 类) ——
+    # 需求 18 类里没有这一类，但「口腔溃疡了怎么办」是用户最常问的一句话。
+    # 图谱没有「处理建议」字段，只有「症状→疾病」和「疾病→科室」，
+    # 所以它不是单字段查询，而是组合作答：可能相关的疾病 + 建议就诊科室。
+    # 语义边界：只做信息整理与就诊指引，不给诊断、剂量或处方。
+    SYMPTOM_ADVICE = "症状—处理建议"
 
     # —— 非固定类型 ——
     OPEN_QUESTION = "开放式咨询"
@@ -99,4 +111,7 @@ TARGET_OBJECT: dict[QaType, tuple[HealthObject, HealthObject | None]] = {
     QaType.DISEASE_DEPARTMENT: (HealthObject.DISEASE, HealthObject.DEPARTMENT),
     QaType.DEPARTMENT_TO_DISEASE: (HealthObject.DEPARTMENT, HealthObject.DISEASE),
     QaType.SYMPTOM_TO_DISEASE: (HealthObject.SYMPTOM, HealthObject.DISEASE),
+    # 处理建议没有单一目标对象：疾病清单 + 科室都是它的组成部分，
+    # 由组合查询自行取用，这里只声明主语是症状。
+    QaType.SYMPTOM_ADVICE: (HealthObject.SYMPTOM, None),
 }

@@ -14,12 +14,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from app.contexts.consultation.domain.model.answer import Reliability
+from app.contexts.consultation.domain.model.answer_section import AnswerSection
 from app.contexts.consultation.domain.model.evidence import EvidenceBundle
 from app.contexts.consultation.domain.model.interpretation import Interpretation
 from app.contexts.consultation.domain.model.qa_type import QaType
+from app.contexts.consultation.domain.service import red_flags
 
-# 一条回答最多列这么多条，避免刷屏（NFR-PERF-03）
-MAX_LISTED_ITEMS = 20
+# 一条回答最多列这么多条，避免刷屏（NFR-PERF-03）。
+# 与 ContextAssembler.DEFAULT_MAX_GRAPH_ITEMS 保持一致：进入上下文的图谱事实
+# 就是 30 条，模板列出来的条数与依据清单也就一一对应，不会出现「正文列了 20 条、
+# 依据却有 30 条」这种对不上的账。
+MAX_LISTED_ITEMS = 30
 
 # 置信度低于这个值，说明问题是靠默认规则猜的。
 #
@@ -31,7 +36,7 @@ CONFIDENCE_FLOOR = 0.9
 # 列表型回答：(前缀模板, 是否追加健康边界提示)
 LIST_TEMPLATES: dict[QaType, tuple[str, bool]] = {
     QaType.DISEASE_SYMPTOM: ("「{name}」可能出现的症状包括：{items}。", False),
-    QaType.SYMPTOM_TO_DISEASE: ("出现「{name}」时，可能相关的疾病有：{items}。", False),
+    QaType.SYMPTOM_TO_DISEASE: ("「{name}」可能和这些疾病有关（只是可能方向，不等于诊断）：{items}。", False),
     QaType.DISEASE_DRUG: ("「{name}」在知识库范围内的常用药品包括：{items}。", True),
     QaType.DRUG_TO_DISEASE: ("「{name}」主要用于以下情况：{items}。", True),
     QaType.DRUG_TO_PRODUCER: ("「{name}」目前收录的生产厂商有：{items}。", False),
@@ -45,6 +50,20 @@ LIST_TEMPLATES: dict[QaType, tuple[str, bool]] = {
     QaType.DEPARTMENT_TO_DISEASE: ("「{name}」常见接诊的疾病包括：{items}。", False),
     QaType.DISEASE_ACOMPANY: ("「{name}」可能伴随的并发症：{items}。", False),
 }
+
+# 症状处理建议（「XX 了怎么办」）。
+#
+# 只答「该往哪儿走」，不铺疾病清单：用户问这件事的时候要的是下一步动作，
+# 不是一张病名表。三十个病名分成四类摆出来，读到第三行就只剩焦虑——
+# 这也是产品方明确否掉的那一版。所以正文只留两件事：
+#   一级方向（挂什么科）＋ 什么时候必须去（就医时机）。
+# 疾病名只作为依据留在「依据清单」里，供追溯和展开，不进正文。
+SYMPTOM_ADVICE_INTRO = (
+    "关于「{name}」，我没法替你判断具体是什么问题，但可以告诉你该往哪儿走："
+)
+SYMPTOM_ADVICE_DEPARTMENT_TEMPLATE = "需要看医生的话，挂{items}比较合适（具体以医院分诊为准）。"
+SYMPTOM_ADVICE_NO_DEPARTMENT = "拿不准挂哪个科，到医院分诊台问一句就行，别为了选科室耽误时间。"
+SYMPTOM_ADVICE_NEXT_STEP = "想再细问「可能是什么问题」，也可以接着问我。"
 
 # 文本型回答：字段名 → 中文标签
 TEXT_LABELS: dict[QaType, str] = {
@@ -67,10 +86,26 @@ BOUNDARY_TYPES: frozenset[QaType] = frozenset(
         QaType.DISEASE_CURE_WAY,
         QaType.DISEASE_CURE_PROB,
         QaType.DISEASE_CURE_LASTTIME,
+        # 处理建议虽然不是治疗方案，但它会被当成「该怎么办」的依据，
+        # 比任何一类固定问答都更需要边界提示。
+        QaType.SYMPTOM_ADVICE,
     }
 )
 
 INSUFFICIENT_TEXT = "知识库中暂时没有找到与这个问题直接对应的资料，建议补充更具体的名称（例如具体的疾病名、症状名）后再试。"
+
+# 并列问句里某一问查空时的说法。关键是「点名这一问没资料」而不是让整条回答
+# 退回 INSUFFICIENT_TEXT：另一问可能已经有答案，整体说「没找到」等于把答出来的也否掉了。
+MISSING_SECTION_TEMPLATES: dict[QaType, str] = {
+    QaType.DRUG_TO_DISEASE: "「{name}」的适应症（能治什么病）知识库里暂无收录，这一问暂时答不了。",
+    QaType.DRUG_TO_PRODUCER: "「{name}」的生产厂商知识库里暂无收录，这一问暂时答不了。",
+}
+MISSING_SECTION_FALLBACK = "关于「{name}」，「{label}」这一问知识库里暂无收录，暂时答不了。"
+
+# 一句话问了两件事、只答全一件时的提示。可靠性必须降成 partial：
+# 答全了的那一问可以信，整条回答不能算「依据充分」。
+COMPOUND_NOTICE = "这句话问了两件事，其中一件没有查到依据，已分别说明，请核对后再使用。"
+COMPOUND_AMBIGUOUS_NOTICE = "问题表述不够明确，已按最可能的意思作答，请确认是否符合用户本意。"
 
 # 文献回答用：每段摘录最多显示多少字，太长就不像回答了
 LITERATURE_SNIPPET_LIMIT = 120
@@ -84,6 +119,62 @@ MIXED_LITERATURE_HEADER = "以下文献内容可作为补充参考（未经人�
 MIXED_NOTICE = "知识图谱只覆盖了问题的一部分，其余内容摘自文献，请核对后再使用。"
 
 
+def truncation_hint(total: int, shown: int) -> str:
+    """（已停用）列表被截断时的文字提示。
+
+    **正文不再追加任何「另有 N 项」**，这个函数只为还在引用它的老代码保留。
+    原因：正文列出来的名字（模型常只挑 8 个）与依据里的条数（上下文 30 条）
+    是两个口径，写进正文就会出现「正文列了 8 个、提示说少了 8 项」这种自相矛盾。
+    截断状态统一由界面上那条「另有 N 项」横幅表达——它只在确认点得开时才出现。
+    """
+    hidden = max(0, int(total) - int(shown))
+    if hidden <= 0:
+        return ""
+    return f"（共 {total} 项，另有 {hidden} 项未列出）"
+
+
+# 饮食类依据的关系标签。图谱适配器输出人类可读标签（宜吃/忌吃），
+# 旧数据 / 测试替身可能仍是关系名，两种都认。
+_DIET_RELATION_LABELS = frozenset({"do_eat", "no_eat", "recommand_eat", "宜吃", "忌吃", "推荐"})
+
+
+def _is_diet_fact(item) -> bool:
+    return (getattr(item, "summary", "") or "") in _DIET_RELATION_LABELS
+
+
+# 处理建议里「科室」依据的标记。适配器写关系名 belongs_to，
+# 旧数据 / 测试替身可能直接写中文，两种都认。
+_DEPARTMENT_RELATION_LABELS = frozenset({"belongs_to", "就诊科室", "科室"})
+
+
+def _is_department_fact(item) -> bool:
+    return (getattr(item, "summary", "") or "") in _DEPARTMENT_RELATION_LABELS
+
+
+def _has_diet_facts(evidence: EvidenceBundle) -> bool:
+    return any(_is_diet_fact(item) for item in evidence.items)
+
+
+def _dedupe(names) -> list[str]:
+    """按出现顺序去重。多个疾病挂同一个科时，科室名会在依据里重复出现。"""
+    seen: dict[str, None] = {}
+    for name in names:
+        if name and name not in seen:
+            seen[name] = None
+    return list(seen)
+
+
+def _display_list_item(item) -> str:
+    """列表型答案里一条依据的呈现文本。
+
+    默认就是标题。疾病→用药被富化过厂商时，依据带 `note`（如「生产厂商：999…」），
+    这里把它拼到药名后面，让正文里能读出厂商；其余问答没有 note，输出与原样一致。
+    """
+    title = item.title
+    note = getattr(item, "note", "")
+    return f"{title}（{note}）" if note else title
+
+
 @dataclass(frozen=True)
 class ComposedAnswer:
     content: str
@@ -92,7 +183,19 @@ class ComposedAnswer:
 
 
 class AnswerComposer:
-    def compose(self, interpretation: Interpretation, evidence: EvidenceBundle) -> ComposedAnswer:
+    def compose(
+        self,
+        interpretation: Interpretation,
+        evidence: EvidenceBundle,
+        *,
+        focus: str = "",
+    ) -> ComposedAnswer:
+        """把依据组织成回答。
+
+        focus 是多步编排第二步实际查过饮食的疾病名（见 multi_step 的取舍）。
+        传它进来，「以「X」为例」里的 X 才和第二步查的数据对得上；
+        不传就退回「依据里第一个疾病」——那只是位置，不是意图。
+        """
         if not evidence:
             return ComposedAnswer(
                 content=INSUFFICIENT_TEXT,
@@ -100,7 +203,19 @@ class AnswerComposer:
                 notice="依据不足，未能给出回答，请核实问题或补充信息。",
             )
 
-        if interpretation.qa_type in LIST_TEMPLATES:
+        if (
+            interpretation.qa_type is QaType.SYMPTOM_TO_DISEASE
+            and _has_diet_facts(evidence)
+        ):
+            # 多步问题的回答：先给可能的疾病，再综合第二步查到的饮食信息（TC-031）
+            content = self._compose_multi_step(interpretation, evidence, focus)
+        elif interpretation.qa_type is QaType.FOOD_RECOMMEND_DISEASE:
+            # 食品→疾病同时覆盖推荐与限制两侧，正文必须把两者分开说（TC-020）
+            content = self._compose_food_disease(interpretation, evidence)
+        elif interpretation.qa_type is QaType.SYMPTOM_ADVICE:
+            # 症状的处理建议：疾病清单 + 就诊科室，两段必须分开说
+            content = self._compose_symptom_advice(interpretation, evidence)
+        elif interpretation.qa_type in LIST_TEMPLATES:
             content = self._compose_list(interpretation, evidence)
         elif interpretation.qa_type in TEXT_LABELS:
             content = self._compose_text(interpretation, evidence)
@@ -115,6 +230,62 @@ class AnswerComposer:
             notice = "问题表述不够明确，已按最可能的意思作答，请确认是否符合用户本意。"
 
         return ComposedAnswer(content=content, reliability=reliability, notice=notice)
+
+    # ------------------------------------------------------------ 并列表作答
+    def compose_sections(
+        self, interpretation: Interpretation, sections: tuple[AnswerSection, ...]
+    ) -> ComposedAnswer:
+        """一句话问了几件事，就分几段作答——包括「这一问没有资料」也要说出来。
+
+        为什么不复用 compose() 拼两遍：那样每段都会自带边界提示，拼出来是两句
+        「不构成诊断」；而且某一问为空时 compose() 会返回整段「没找到」，
+        把另一问已经答出来的内容一起吞掉。
+
+        可靠性只降不升：只要有一问落下，整条回答最高 partial。用户看到的是
+        「一问有答案、一问没答案」，标成「依据充分」会让咨询人员拿它当完整结论用。
+        """
+        if not sections:
+            return self.compose(interpretation, EvidenceBundle())
+
+        blocks: list[str] = []
+        missing: list[QaType] = []
+        for section in sections:
+            if section.answered:
+                blocks.append(
+                    self._list_body(
+                        interpretation.subject_name, section.qa_type, section.evidence
+                    )
+                )
+            else:
+                missing.append(section.qa_type)
+                blocks.append(self._missing_body(interpretation.subject_name, section.qa_type))
+
+        content = "\n\n".join(blocks)
+        if any(section.qa_type in BOUNDARY_TYPES for section in sections):
+            # 单独一行收尾：挂在最后一段末尾，会读成「厂商清单需要遵医嘱」
+            content = f"{content}\n\n{BOUNDARY_HINT}"
+
+        notices: list[str] = []
+        reliability = Reliability.SUPPORTED
+        if missing:
+            reliability = Reliability.PARTIAL
+            notices.append(COMPOUND_NOTICE)
+        if interpretation.confidence < CONFIDENCE_FLOOR:
+            reliability = Reliability.PARTIAL
+            notices.append(COMPOUND_AMBIGUOUS_NOTICE)
+
+        return ComposedAnswer(
+            content=content,
+            reliability=reliability,
+            notice=" ".join(notices),
+        )
+
+    @staticmethod
+    def _missing_body(name: str, qa_type: QaType) -> str:
+        template = MISSING_SECTION_TEMPLATES.get(qa_type)
+        if template is not None:
+            return template.format(name=name)
+        return MISSING_SECTION_FALLBACK.format(name=name, label=qa_type.value)
 
     # ------------------------------------------------------------ 文献型回答
     def compose_from_literature(self, question: str, evidence: EvidenceBundle) -> ComposedAnswer:
@@ -148,6 +319,8 @@ class AnswerComposer:
         interpretation: Interpretation,
         structured: EvidenceBundle,
         literature: EvidenceBundle,
+        *,
+        focus: str = "",
     ) -> ComposedAnswer:
         """图谱答一半、文献补另一半（FR-022）。
 
@@ -160,7 +333,7 @@ class AnswerComposer:
             return self.compose_from_literature(interpretation.subject_name, literature)
 
         # 结构化部分可能已经在结尾带了边界提示，先摘掉，最后统一加一次
-        body = self.compose(interpretation, structured).content
+        body = self.compose(interpretation, structured, focus=focus).content
         if body.endswith(BOUNDARY_HINT):
             body = body[: -len(BOUNDARY_HINT)].rstrip()
 
@@ -204,19 +377,130 @@ class AnswerComposer:
     @staticmethod
     def _compose_list(interpretation: Interpretation, evidence: EvidenceBundle) -> str:
         template, needs_boundary = LIST_TEMPLATES[interpretation.qa_type]
-
-        names = [item.title for item in evidence.items]
-        shown = names[:MAX_LISTED_ITEMS]
-        # 用知识库里的真实总数，而不是「查回来几条」——皮肤科挂着六百多个疾病，
-        # 拿截断后的条数去算，回答里那句「另有 N 项」会差得很离谱
-        hidden = max(0, evidence.known_total - len(shown))
-
-        content = template.format(name=interpretation.subject_name, items="、".join(shown))
-        if hidden:
-            content += f"（另有 {hidden} 项未列出）"
+        content = AnswerComposer._list_body(
+            interpretation.subject_name, interpretation.qa_type, evidence
+        )
         if needs_boundary:
             content += BOUNDARY_HINT
         return content
+
+    @staticmethod
+    def _list_body(name: str, qa_type: QaType, evidence: EvidenceBundle) -> str:
+        """列表型回答的正文，不带边界提示——边界由调用方统一加一次。
+
+        并列表作答要拼好几段，每段各加一遍提示就会叠出两句「不构成诊断」。
+
+        **正文不写「另有 N 项未列出」**：正文列的是模型/模板挑出来的名字，
+        依据里是上下文里的全部事实，两个条数不是一回事。写进正文就会出现
+        「正文列了 8 个、提示说 38 项里少了 8 项」这种对不上的账。
+        截断状态一律由界面上的横幅表达，那条横幅只在确认还点得开时才出现。
+        """
+        entry = LIST_TEMPLATES.get(qa_type)
+        if entry is None:
+            # 未来新增的并列表问法若还不是列表型，退回「原样陈述」，不留空段
+            return AnswerComposer._compose_plain(evidence)
+
+        template = entry[0]
+        names = [_display_list_item(item) for item in evidence.items]
+        shown = names[:MAX_LISTED_ITEMS]
+        return template.format(name=name, items="、".join(shown))
+
+    @staticmethod
+    def _compose_food_disease(interpretation: Interpretation, evidence: EvidenceBundle) -> str:
+        """食品→疾病：推荐侧与限制侧分开列，不能混成一句「和这些疾病有关」。
+
+        依据的 summary 携带关系标签（宜吃 / 推荐 / 忌吃），据此分组；
+        summary 仍是旧值（do_eat / recommand_eat / no_eat）时也认。
+        """
+        limit_labels = {"忌吃", "no_eat", "禁忌"}
+        recommend = [item.title for item in evidence.items if item.summary not in limit_labels]
+        limit = [item.title for item in evidence.items if item.summary in limit_labels]
+
+        lines: list[str] = []
+        if recommend:
+            shown = recommend[:MAX_LISTED_ITEMS]
+            lines.append(
+                LIST_TEMPLATES[QaType.FOOD_RECOMMEND_DISEASE][0].format(
+                    name=interpretation.subject_name, items="、".join(shown)
+                )
+            )
+        if limit:
+            shown = limit[:MAX_LISTED_ITEMS]
+            lines.append(
+                LIST_TEMPLATES[QaType.FOOD_LIMIT_DISEASE][0].format(
+                    name=interpretation.subject_name, items="、".join(shown)
+                )
+            )
+
+        # 截断提示不进正文（同样的理由见 _list_body）
+        return "".join(lines)
+
+    @staticmethod
+    def _compose_symptom_advice(interpretation: Interpretation, evidence: EvidenceBundle) -> str:
+        """「XX 了怎么办」：一句接住 → 挂什么科 → 什么时候必须去。
+
+        依据里同时有疾病名与科室名（靠 summary 里的关系名区分），但正文只用科室：
+        疾病名回答的是「可能是什么病」，那是另一个问题的答案，混进来就把一句
+        「怎么办」铺成了一张病名表。疾病名仍随依据返回，可在依据清单里追溯。
+
+        版式是短的：一段话 + 两三条短句。用户是带着症状来问的，读长句的成本比平时高。
+        """
+        department_items = [item for item in evidence.items if _is_department_fact(item)]
+        departments = _dedupe(item.title for item in department_items)
+
+        lines: list[str] = [SYMPTOM_ADVICE_INTRO.format(name=interpretation.subject_name)]
+
+        if departments:
+            lines.append(
+                SYMPTOM_ADVICE_DEPARTMENT_TEMPLATE.format(items="、".join(departments))
+            )
+        else:
+            lines.append(SYMPTOM_ADVICE_NO_DEPARTMENT)
+
+        # 就医时机按症状取：口腔溃疡能说「超过两周」，别的症状只能说「很久不好」
+        lines.append(red_flags.seek_care_for(interpretation.subject_name))
+
+        lines.append("")
+        lines.append(SYMPTOM_ADVICE_NEXT_STEP)
+        return "\n".join(lines) + "\n\n" + BOUNDARY_HINT
+
+    @staticmethod
+    def _compose_multi_step(
+        interpretation: Interpretation, evidence: EvidenceBundle, focus: str = ""
+    ) -> str:
+        """多步作答：第一步的疾病清单 + 第二步针对那个疾病的饮食建议。
+
+        第二步查询固定以「多步计划里的那个疾病」为对象（见 multi_step 的取舍），
+        所以这里也按它组织措辞，不假装对所有疾病都查过饮食。
+
+        注意不能按位置取「清单里的第一个疾病」：清单是按名字排的，
+        第一个常常是罕见病，而饮食依据是第二步查另一个病得来的，
+        两者对不上号，正文就会把别的病的饮食安到这个病头上（OBS-6）。
+        """
+        diseases = [item.title for item in evidence.items if not _is_diet_fact(item)]
+        diet = [item for item in evidence.items if _is_diet_fact(item)]
+        shown_diseases = diseases[:MAX_LISTED_ITEMS]
+
+        lines = [
+            LIST_TEMPLATES[QaType.SYMPTOM_TO_DISEASE][0].format(
+                name=interpretation.subject_name, items="、".join(shown_diseases)
+            )
+        ]
+        if not diet:
+            return "".join(lines)
+
+        disease = focus or (diseases[0] if diseases else "该疾病")
+        recommend = [item.title for item in diet if item.summary not in {"no_eat", "忌吃", "禁忌"}]
+        limit = [item.title for item in diet if item.summary in {"no_eat", "忌吃", "禁忌"}]
+        if recommend:
+            lines.append(
+                f"以「{disease}」为例，饮食上可参考：{'、'.join(recommend[:MAX_LISTED_ITEMS])}。"
+            )
+        if limit:
+            lines.append(
+                f"同时应避免：{'、'.join(limit[:MAX_LISTED_ITEMS])}。"
+            )
+        return "\n".join(lines)
 
     @staticmethod
     def _compose_text(interpretation: Interpretation, evidence: EvidenceBundle) -> str:

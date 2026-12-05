@@ -1,4 +1,8 @@
-"""管理操作审计仓储。detail 只写摘要，不写令牌或密钥。"""
+"""管理操作审计仓储。detail 只写摘要，不写令牌或密钥。
+
+列表接口支持服务端分页与模糊查询：keyword 同时匹配动作、操作人、
+对象标识与摘要 JSON，避免前端把几百条日志全拉下来再过滤。
+"""
 from __future__ import annotations
 
 import json
@@ -14,6 +18,24 @@ class MySQLAuditRepository(AuditRepository):
 
     def __init__(self, mysql: MySQLClient) -> None:
         self._mysql = mysql
+
+    @staticmethod
+    def _filters(action: str = "", keyword: str = "") -> tuple[str, list]:
+        clauses: list[str] = []
+        params: list = []
+        if action:
+            clauses.append("action = %s")
+            params.append(action)
+        needle = (keyword or "").strip()
+        if needle:
+            like = f"%{needle}%"
+            clauses.append(
+                "(action LIKE %s OR operator LIKE %s OR target_type LIKE %s "
+                "OR target_id LIKE %s OR detail_json LIKE %s)"
+            )
+            params.extend([like, like, like, like, like])
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        return where, params
 
     def append(
         self,
@@ -38,14 +60,20 @@ class MySQLAuditRepository(AuditRepository):
             ),
         )
 
-    def list(self, limit: int = 50, action: str = "") -> list[dict]:
-        sql = f"SELECT * FROM `{self.TABLE}`"
-        params: tuple = ()
-        if action:
-            sql += " WHERE action = %s"
-            params = (action,)
-        sql += " ORDER BY created_at DESC LIMIT %s"
-        rows = self._mysql.query(sql, (*params, limit))
+    def list(
+        self,
+        limit: int = 50,
+        action: str = "",
+        keyword: str = "",
+        offset: int = 0,
+    ) -> list[dict]:
+        where, params = self._filters(action, keyword)
+        params.extend([max(1, min(int(limit), 200)), max(0, int(offset))])
+        rows = self._mysql.query(
+            f"SELECT * FROM `{self.TABLE}` {where}"
+            "ORDER BY created_at DESC, log_id DESC LIMIT %s OFFSET %s",
+            tuple(params),
+        )
         return [
             {
                 "log_id": row["log_id"],
@@ -58,3 +86,10 @@ class MySQLAuditRepository(AuditRepository):
             }
             for row in rows
         ]
+
+    def count(self, action: str = "", keyword: str = "") -> int:
+        where, params = self._filters(action, keyword)
+        row = self._mysql.query_one(
+            f"SELECT COUNT(*) AS total FROM `{self.TABLE}` {where}", tuple(params)
+        )
+        return int(row["total"]) if row else 0

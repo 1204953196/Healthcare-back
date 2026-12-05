@@ -13,8 +13,12 @@ prod 若用 BAAI/bge-m3 则约 2G；下载走 HF_ENDPOINT 镜像，之后走本�
        schema 为 dense 向量 + BM25 稀疏向量双字段，text 用 jieba 中文分词；
        稀疏字段由 Milvus 的 BM25 Function 自动生成，支持混合检索
     2. milvus_manifest.json（版本指纹：模型 + 切片参数 + 文档集合 + 检索 schema
-       + 融合算法/权重/名额；换任一参数旧缓存自动失效）
+       + 融合算法/权重/名额 + 切片清洗规则版本；换任一参数旧缓存自动失效）
     3. 控制台/日志里的一份体检报告（片段数、平均长度、去重率）
+
+切片前会按 docs/文献切片清洗规则.md 做版面清洗：单栏/双栏重排、
+去页眉页脚、截断参考文献、扫描页 OCR 回退。规则版本写进清单指纹，
+**规则或切片参数变了都必须重建一次索引**。
 
 重建是幂等的：每次先删旧集合再写，避免重复片段越积越多。
 **升级到混合检索、或换过 BM25 分词器 / 融合参数后必须重建一次**：
@@ -30,7 +34,7 @@ import logging
 from collections import Counter
 from pathlib import Path
 
-from app.config import PROJECT_ROOT, build_settings
+from app.config import build_settings, resolve_project_path
 from app.contexts.consultation.infrastructure.embedding import EmbeddingModel
 from app.contexts.consultation.infrastructure.milvus_retriever import MilvusRetriever
 from app.contexts.consultation.infrastructure.pdf_loader import load_chunks
@@ -38,23 +42,21 @@ from app.shared.logging import setup_logging
 
 logger = logging.getLogger(__name__)
 
-DOCS_DIR = PROJECT_ROOT / "docs"
-
-
 def main() -> None:
     settings = build_settings()
     setup_logging(settings.log_level)
     rag = settings.rag
+    docs_dir = resolve_project_path(rag.source_dir)
 
-    logger.info("文献目录：%s", DOCS_DIR)
-    pdf_files = sorted(Path(DOCS_DIR).glob("*.pdf"))
+    logger.info("文献目录：%s", docs_dir)
+    pdf_files = sorted(docs_dir.glob("*.pdf"))
     chunks = load_chunks(
-        Path(DOCS_DIR),
+        docs_dir,
         chunk_size=rag.chunk_size,
         chunk_overlap=rag.chunk_overlap,
     )
     if not chunks:
-        logger.error("没有切出任何片段，检查 docs/ 下是否有 PDF")
+        logger.error("没有切出任何片段，检查文献源目录下是否有 PDF：%s", docs_dir)
         return
 
     _report(chunks)

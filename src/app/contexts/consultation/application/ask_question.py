@@ -156,7 +156,7 @@ class AskQuestion:
             status=cached.status,
             reliability=cached.reliability,
             notice=cached.notice,
-            evidence=EvidenceBundle(items=list(cached.evidence)),
+            evidence=EvidenceBundle(items=list(cached.evidence), total=cached.evidence_total),
             operator=question.operator or "",
             created_at=datetime.now(),
             rag_trace=trace,

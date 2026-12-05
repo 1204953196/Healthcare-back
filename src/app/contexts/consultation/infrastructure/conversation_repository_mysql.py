@@ -42,24 +42,43 @@ class MySQLConversationRepository:
         )
         return self._to_conversation(row) if row else None
 
-    def list_recent(
-        self,
-        limit: int = 30,
-        operator: str = "",
-    ) -> list[Conversation]:
+    @staticmethod
+    def _filters(operator: str = "", keyword: str = "") -> tuple[str, list]:
         # 0 轮的空壳不进列表：那是「点了新建但没提问」留下的，列出来只是噪音
         clauses: list[str] = ["turn_count > 0"]
         params: list = []
         if operator:
             clauses.append("operator = %s")
             params.append(operator)
-
+        needle = (keyword or "").strip()
+        if needle:
+            like = f"%{needle}%"
+            clauses.append("(title LIKE %s OR last_question LIKE %s)")
+            params.extend([like, like])
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-        params.append(limit)
+        return where, params
+
+    def list_recent(
+        self,
+        limit: int = 30,
+        operator: str = "",
+        keyword: str = "",
+        offset: int = 0,
+    ) -> list[Conversation]:
+        where, params = self._filters(operator, keyword)
+        params.extend([max(1, min(int(limit), 100)), max(0, int(offset))])
         rows = self._client.query(
-            f"SELECT * FROM {TABLE} {where}ORDER BY updated_at DESC LIMIT %s", tuple(params)
+            f"SELECT * FROM {TABLE} {where}ORDER BY updated_at DESC LIMIT %s OFFSET %s",
+            tuple(params),
         )
         return [self._to_conversation(row) for row in rows]
+
+    def count_recent(self, operator: str = "", keyword: str = "") -> int:
+        where, params = self._filters(operator, keyword)
+        row = self._client.query_one(
+            f"SELECT COUNT(*) AS total FROM {TABLE} {where}", tuple(params)
+        )
+        return int(row["total"]) if row else 0
 
     def delete(self, conversation_id: str) -> None:
         self._client.execute(f"DELETE FROM {TABLE} WHERE conversation_id = %s", (conversation_id,))

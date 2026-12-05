@@ -26,7 +26,10 @@ jieba>=0.42
 pymilvus>=2.5
 milvus-lite>=2.4
 sentence-transformers>=3.0
-pypdf>=4.0
+# PyMuPDF 自带 Adobe-GB1 等 CMap，能正确抽取国内期刊 PDF 的中文；
+# rapidocr-onnxruntime 只在极少数没有字符映射的老 PDF 上按需回退。
+pymupdf>=1.24
+rapidocr-onnxruntime>=1.2
 
 # 测试
 pytest>=8.0

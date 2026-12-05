@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Iterator, Sequence
 
 from app.config import LLMConfig
@@ -37,7 +38,13 @@ logger = logging.getLogger(__name__)
 # 提示词版本。改了这里就要让缓存失效——同一句话在不同提示词下，
 # 答案质量完全不同，用老缓存等于用老提示词。
 # v3：加入 <history> 段与多轮指代规则
-PROMPT_VERSION = "rag.v3"
+# v4：加入场景化的表达要求（症状—处理建议要说得像人话）
+# v5：症状—处理建议改成只给就医指引、不铺病名清单；症状—疾病不再分类分组
+# v6：症状—疾病取消「最多 8 个」的限量——正文少列的那些在界面上看不回来，
+#     用户会拿正文条数和依据条数对比，对不上就是 bug
+# v7：输出侧清理提示词标签（见 strip_prompt_tags）——回答行为变了，
+#     旧缓存里可能还存着带 <context> 的回答，必须让缓存一起失效
+PROMPT_VERSION = "rag.v7"
 
 SYSTEM_PROMPT = """你是大健康企业的信息咨询助手，服务对象是内部咨询人员。
 
@@ -83,6 +90,129 @@ USER_PROMPT_WITH_HISTORY = """场景：{scene}
 
 请依据 <context> 内的编号资料回答，并在每个结论后标注资料编号。
 问题里如有「它」「这个」「那」之类指代，按 <history> 判断所指对象，但事实仍只能来自 <context>。"""
+
+# 场景化的表达要求。上面的规则管「能不能这么说」，这里管「怎么说人话」：
+# 同一份依据，写成年表还是写成一句能听懂的话，用户感受完全不同。
+# 只放对措辞的要求，不放松任何一条事实约束。
+SCENE_GUIDANCE: dict[str, str] = {
+    "症状—处理建议": (
+        "这次用户问的是某个症状该怎么办。资料里有疾病名，也有科室，但用户要的是"
+        "下一步动作，不是一张病名表。请按下面的方式组织回答：\n"
+        "1. 开头用一句自然的话回应，别急着下结论；不要用「该症状」「综上所述」这类书面语。\n"
+        "2. 不要罗列疾病名，也不要把资料里的病名换一种说法排成清单——"
+        "那等于把「怎么办」答成「可能是哪些病」，答非所问。\n"
+        "3. 直接给就医方向：资料里有科室就说挂什么科；资料里没有就说去分诊台问，不要猜。\n"
+        "4. 给一句就医时机提醒（例如「很久不见好、反复发作或影响吃饭喝水，就尽早就医」）。\n"
+        "   不要写具体天数、剂量或治愈率——资料里没有这些。\n"
+        "5. 用第二人称、语气平和：可以安慰，但不要夸张，也不要替用户判断病情轻重、更不要下诊断。\n"
+        "6. 全文控制在 120 字以内，宁可短，不要铺开。"
+    ),
+    "症状—疾病": (
+        "这次用户是在问某个症状可能对应哪些疾病，请按下面的方式组织回答：\n"
+        "1. 直接说「和它可能有关的疾病有……」，不要描述知识库或图谱本身，\n"
+        "   也不要说「资料仅列出」「现有信息不足以」这类系统内部的话——用户不关心我们的数据长什么样。\n"
+        "2. 平铺列举资料里出现的疾病，按资料顺序写，不要自行删减、也不要只挑「常见的那几个」；\n"
+        "   不要分类、不要分组、不要写小标题。资料给了几条就写几条——用户要的是完整清单，\n"
+        "   不是精选；少写的那部分在界面上没有任何地方能看到。\n"
+        "3. 明确这是可能方向、不等于诊断，不要替用户判断病情轻重。\n"
+        "4. 资料里没有处理建议时就不要展开怎么治，可以在结尾建议尽早就医，或提示用户可以继续问某一种病。"
+    ),
+}
+
+
+# --------------------------------------------------------------------------- #
+# 输出侧清理：提示词标签不能出现在给用户看的正文里
+# --------------------------------------------------------------------------- #
+# 模型偶尔会把提示词里的标签名当成普通词用，例如
+# 「<context> 中只有 4 条忌吃资料」。那是提示词骨架，不是内容——
+# 用户看到只会以为系统在自言自语，也算「内部实现信息外泄」
+# （NFR-USE-04 / TC-069）。实测历史回答里 7/253 条命中。
+#
+# 处理办法不是删掉：删掉会把「<context> 中只有…」变成「中只有…」，
+# 句子断了。换成等义的人话——「所列资料中只有…」——意思不变，读着正常。
+_PROMPT_TAG_REPLACEMENT = {"context": "所列资料", "history": "此前对话"}
+# 开标签连同两侧空格一起换掉：模型写「<context> 中只有…」时，
+# 空格是围着拉丁标签的，中文里不该留（否则读成「所列资料 中只有」）。
+_PROMPT_OPEN_TAG = re.compile(r"[ \t]*<(context|history)>[ \t]*", re.IGNORECASE)
+# 闭合标签只起分隔作用，连同后面的空格一起去掉
+_PROMPT_CLOSE_TAG = re.compile(r"</(context|history)>[ \t]*", re.IGNORECASE)
+# 流式场景的前缀匹配用：标签可能被切在两个片段之间
+_PROMPT_TAGS = ("<context>", "</context>", "<history>", "</history>")
+_PROMPT_TAG_MAX_LEN = max(len(tag) for tag in _PROMPT_TAGS)
+
+
+def _replace_prompt_tag(match: re.Match) -> str:
+    return _PROMPT_TAG_REPLACEMENT[match.group(1).lower()]
+
+
+def strip_prompt_tags(text: str) -> str:
+    """把模型输出里的提示词标签换成人话。"""
+    text = _PROMPT_OPEN_TAG.sub(_replace_prompt_tag, text or "")
+    return _PROMPT_CLOSE_TAG.sub("", text)
+
+
+def _has_meaningful_text(text: str) -> bool:
+    """剥掉提示词标签后还剩内容，才算模型真的说了话。
+
+    只有标签的输出（例如「<context></context>」）等于没回答——
+    按空内容处理，让上层退回模板，而不是把「所列资料」发给用户。
+    """
+    without = _PROMPT_CLOSE_TAG.sub("", _PROMPT_OPEN_TAG.sub("", text or ""))
+    return bool(without.strip())
+
+
+class _PromptTagStripper:
+    """流式输出下的提示词标签清理。
+
+    流式下有两件麻烦事都要管住：
+      1. 标签可能被切在两个片段之间（"<con" + "text>"）——可能
+         是标签前缀的尾巴要留住，等下一段到了再决定吐不吐；
+      2. 标签后面那个空格可能落在下一段（"<context>" + " 内只有"）——
+         围着拉丁标签的空格在中文里不需要，所以替换词要扣到下一段再定。
+    """
+
+    def __init__(self) -> None:
+        self._pending = ""  # 待定尾巴：标签前缀，或刚替换出来的词
+        self._emitted = False  # 是否已经吐过实质内容
+
+    def feed(self, text: str) -> str:
+        text = text or ""
+        # 上次扣下的是替换词：这一段开头那个空格是围着拉丁标签的，中文里不需要
+        if self._pending in _PROMPT_TAG_REPLACEMENT.values() and text[:1] in (" ", "\t"):
+            text = text.lstrip(" \t")
+        buf = self._pending + text
+        buf = _PROMPT_OPEN_TAG.sub(_replace_prompt_tag, buf)
+        buf = _PROMPT_CLOSE_TAG.sub("", buf)
+        # 末尾是刚替换出来的词：扣下来，等下一段确认后面跟不跟空格
+        held = ""
+        for word in _PROMPT_TAG_REPLACEMENT.values():
+            if buf.endswith(word):
+                buf = buf[: -len(word)]
+                held = word
+                break
+        # 到这儿整段不剩东西了 → 模型其实只吐了一个标签
+        if not buf.strip():
+            self._pending = held
+            return ""
+        keep = 0
+        for size in range(min(_PROMPT_TAG_MAX_LEN - 1, len(buf)), 0, -1):
+            tail = buf[-size:].lower()
+            if any(tag.startswith(tail) for tag in _PROMPT_TAGS):
+                keep = size
+                break
+        out = buf[: len(buf) - keep] if keep else buf
+        if out.strip():
+            self._emitted = True
+        self._pending = (buf[-keep:] if keep else "") + held
+        return out
+
+    def flush(self) -> str:
+        """流结束：把留下的尾巴交出去。"""
+        tail, self._pending = self._pending, ""
+        if not self._emitted and tail.strip() in ("", *_PROMPT_TAG_REPLACEMENT.values()):
+            # 整段回答只有一个提示词标签：等于没回答
+            return ""
+        return strip_prompt_tags(tail)
 
 
 class DeepSeekGenerator:
@@ -135,8 +265,9 @@ class DeepSeekGenerator:
                 timeout=self._timeout,
             )
 
-            content = (response.choices[0].message.content or "").strip()
-            if not content:
+            raw = response.choices[0].message.content or ""
+            content = strip_prompt_tags(raw).strip()
+            if not content or not _has_meaningful_text(raw):
                 raise ValueError("模型返回了空内容")
         except Exception:
             self._breaker.record_failure()
@@ -167,6 +298,8 @@ class DeepSeekGenerator:
             raise GenerationUnavailable("模型调用熔断中，本次不发起请求")
 
         produced = False
+        raw_parts: list[str] = []
+        stripper = _PromptTagStripper()
         try:
             response = self._client_instance().chat.completions.create(
                 model=self._config.model,
@@ -182,8 +315,11 @@ class DeepSeekGenerator:
                     continue
                 delta = getattr(choices[0].delta, "content", None)
                 if delta:
-                    produced = True
-                    yield delta
+                    raw_parts.append(delta)
+                    cleaned = stripper.feed(delta)
+                    if cleaned:
+                        produced = True
+                        yield cleaned
         except GeneratorExit:
             # 用户点了「停止」或连接断了。这不是模型故障，不能计入熔断
             logger.info("流式生成被调用方中止：%s", question.text)
@@ -192,7 +328,13 @@ class DeepSeekGenerator:
             self._breaker.record_failure()
             raise
 
-        if not produced:
+        # 收尾：把留作「可能是标签前缀」的尾巴交出去
+        tail = stripper.flush()
+        if tail:
+            produced = True
+            yield tail
+
+        if not produced or not _has_meaningful_text("".join(raw_parts)):
             self._breaker.record_failure()
             raise ValueError("模型流式返回了空内容")
 
@@ -202,6 +344,37 @@ class DeepSeekGenerator:
     def circuit_open(self) -> bool:
         """给健康检查 / 运维脚本看的状态。"""
         return self._breaker.is_open
+
+    def status(self) -> dict:
+        """管理端运行总览用的本地状态快照，不发起真实模型调用。"""
+        return {
+            "configured": self.configured,
+            "model": self._config.model,
+            "base_url": self._config.base_url,
+            "circuit_open": self._breaker.is_open,
+            "failures": self._breaker.failures,
+            "prompt_version": self.prompt_version,
+        }
+
+    def configure(self, *, model: str | None = None, base_url: str | None = None) -> None:
+        """管理端热更新模型名 / 地址。地址变化时丢弃旧客户端，下次调用重建。"""
+        if model:
+            object.__setattr__(self._config, "model", model.strip())
+        if base_url:
+            object.__setattr__(self._config, "base_url", base_url.strip())
+            self._client = None
+
+    def reset_circuit(self) -> None:
+        """运维手动恢复：换完密钥或确认模型恢复后，不必等冷却。"""
+        self._breaker.reset()
+
+    def prepare(self) -> None:
+        """预热：只建客户端，不发请求。
+
+        openai SDK 的 import 和客户端构造会在第一个问题上吃掉几百毫秒，
+        这跟用户问什么无关。启动时先做掉，首问就少等这一段。
+        """
+        self._client_instance()
 
     # ------------------------------------------------------------------ 内部
     def _build_messages(
@@ -225,6 +398,11 @@ class DeepSeekGenerator:
             user = USER_PROMPT.format(
                 scene=scene, question=question.prompt_text, references=references
             )
+
+        # 场景化的措辞要求接在最后：离问题越近的指令，模型越当回事
+        guidance = SCENE_GUIDANCE.get((scene or "").strip())
+        if guidance:
+            user = f"{user}\n\n{guidance}"
 
         return [
             {"role": "system", "content": SYSTEM_PROMPT},

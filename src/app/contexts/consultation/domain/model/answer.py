@@ -47,7 +47,7 @@ class Answer:
     created_at: datetime | None = None
 
     # RAG 链路的可观测字段。存 dict 而不是强类型，是为了让领域模型不依赖
-    # 检索实现的结构；它们不落库（业务表结构不变），只在响应和日志里出现。
+    # 检索实现的结构；自 Phase 1 起随回答一起落库，管理端「问答排查」直接读取。
     rag_trace: dict = field(default_factory=dict)  # 检索执行情况：命中数、最高分、索引版本
     grounding: dict = field(default_factory=dict)  # 生成结果的接地校验结论
     used_model: bool = False  # 正文是否由模型生成（False = 模板）
@@ -69,6 +69,23 @@ class Answer:
     @property
     def evidence_titles(self) -> list[str]:
         return [item.to_display() for item in self.evidence.items]
+
+    @property
+    def page_items(self) -> int:
+        """依据清单里参与「查看更多」翻页的图谱条数。
+
+        清单里除了翻页池（第一步查到的候选疾病），还可能混着不参与翻页的条目：
+        多步编排第二步查到的饮食依据、文献摘录、图谱召回补充。它们实实在在占着
+        清单的位置，却不在翻页池里——翻页偏移按「已展示条数」算就会跳过几条疾病，
+        用户永远看不到。总条数与翻页位置都要按这个数换算。
+
+        老记录没有这个数，按「清单里全是池内条目」处理，行为与从前一致。
+        """
+        try:
+            value = int((self.rag_trace or {}).get("page_items") or 0)
+        except (TypeError, ValueError):
+            value = 0
+        return value or len(self.evidence.items)
 
     @property
     def citations(self) -> list[Citation]:

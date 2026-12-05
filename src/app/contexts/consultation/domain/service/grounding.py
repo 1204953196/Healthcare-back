@@ -37,13 +37,30 @@ class GroundingReport:
     unsupported_numbers: tuple[str, ...] = ()  # 上下文中找不到的数字
     overlap: float = 0.0  # 回答与上下文的字面重合度 0~1
     verdict: Verdict = "grounded"
+    # 校验本身是否完整跑完。校验器自身异常时为 False：不能因为「没校验」就
+    # 把回答丢掉（用户已经看到正文了），但必须标注并降级可靠性（TC-032）。
+    checked: bool = True
+    # 未完成的原因，只进日志，不对外展示（避免暴露内部异常信息）。
+    unchecked_reason: str = ""
+
+    @classmethod
+    def unverified(cls, reason: str = "") -> "GroundingReport":
+        """校验未完成时的报告：不允许冒充 grounded。"""
+        return cls(
+            verdict="weak",
+            overlap=0.0,
+            checked=False,
+            unchecked_reason=(reason or "")[:200],
+        )
 
     @property
     def needs_review(self) -> bool:
-        return self.verdict != "grounded"
+        return not self.checked or self.verdict != "grounded"
 
     def notice(self) -> str:
         """给咨询人员看的一句话。不提技术细节，只说清「哪里需要核对」。"""
+        if not self.checked:
+            return "依据校验未完成，本条回答未能自动核对与依据的对应关系，请人工重点核对后使用。"
         if self.verdict == "grounded":
             return ""
         problems: list[str] = []
@@ -63,6 +80,7 @@ class GroundingReport:
             "invalid": list(self.invalid),
             "unsupported_numbers": list(self.unsupported_numbers),
             "overlap": round(self.overlap, 4),
+            "checked": self.checked,
         }
 
 

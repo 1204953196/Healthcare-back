@@ -6,12 +6,20 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Query, Request
 
-from app.contexts.consultation.interfaces.http.mappers import to_ask_response
-from app.contexts.consultation.interfaces.http.schemas import AskRequest, AskResponse
+from app.contexts.consultation.interfaces.http.mappers import (
+    to_ask_response,
+    to_evidence_item,
+)
+from app.contexts.consultation.interfaces.http.schemas import (
+    AnswerEvidencePage,
+    AskRequest,
+    AskResponse,
+)
+from app.contexts.consultation.interfaces.http.security import require_consult_access
 
-router = APIRouter(prefix="/qa", tags=["问答"])
+router = APIRouter(prefix="/qa", tags=["问答"], dependencies=[Depends(require_consult_access)])
 
 
 @router.post(
@@ -24,3 +32,29 @@ def ask(payload: AskRequest, request: Request) -> AskResponse:
     container = request.app.state.container
     answer = container.ask_question.execute(payload.question, operator=payload.operator)
     return to_ask_response(answer)
+
+
+@router.get(
+    "/answers/{answer_id}/evidence",
+    response_model=AnswerEvidencePage,
+    summary="查看更多依据",
+    description=(
+        "当回答里的依据被截断（evidence_truncated=true）时，按 offset/limit 继续取回。"
+        "total 是图谱真实命中总数，可能远大于单页条数。"
+    ),
+)
+def answer_evidence(
+    answer_id: str,
+    request: Request,
+    offset: int = Query(default=0, ge=0, description="跳过条数"),
+    limit: int = Query(default=100, ge=1, le=500, description="本页最多返回条数"),
+) -> AnswerEvidencePage:
+    container = request.app.state.container
+    page = container.expand_answer_evidence.execute(answer_id, offset=offset, limit=limit)
+    return AnswerEvidencePage(
+        answer_id=page.answer_id,
+        total=page.total,
+        offset=page.offset,
+        limit=page.limit,
+        items=[to_evidence_item(item) for item in page.items],
+    )

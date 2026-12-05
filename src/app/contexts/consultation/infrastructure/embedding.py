@@ -36,6 +36,9 @@ class EmbeddingModel:
         self._cache_size = max(0, int(cache_size))
         self._cache: OrderedDict[str, list[float]] = OrderedDict()
         self._cache_lock = threading.Lock()
+        # 加载锁：启动预热线程和第一个真实请求可能同时到达。
+        # 没有这把锁，两边会各加载一份模型——2G 权重读两次，内存直接翻倍。
+        self._load_lock = threading.Lock()
 
     @property
     def dimension(self) -> int:
@@ -110,17 +113,22 @@ class EmbeddingModel:
         if self._model is not None:
             return self._model
 
-        os.environ.setdefault("HF_ENDPOINT", DEFAULT_ENDPOINT)
+        with self._load_lock:
+            # 双重检查：另一个线程可能在我们等锁的时候已经加载完了
+            if self._model is not None:
+                return self._model
 
-        # 延迟 import：不开启文献检索时，不该把 torch 拉进内存
-        from sentence_transformers import SentenceTransformer
+            os.environ.setdefault("HF_ENDPOINT", DEFAULT_ENDPOINT)
 
-        target = self._resolve_target()
-        logger.info("正在加载向量模型：%s（首次需要下载，可能较慢）", target)
-        self._model = SentenceTransformer(target)
-        self._dimension = self._model.get_sentence_embedding_dimension()
-        logger.info("向量模型加载完成，维度 %s", self._dimension)
-        return self._model
+            # 延迟 import：不开启文献检索时，不该把 torch 拉进内存
+            from sentence_transformers import SentenceTransformer
+
+            target = self._resolve_target()
+            logger.info("正在加载向量模型：%s（首次需要下载，可能较慢）", target)
+            self._model = SentenceTransformer(target)
+            self._dimension = self._model.get_sentence_embedding_dimension()
+            logger.info("向量模型加载完成，维度 %s", self._dimension)
+            return self._model
 
     def _resolve_target(self) -> str:
         """配置里写的是本地目录就用目录，写的是 HuggingFace 名字就去下载。

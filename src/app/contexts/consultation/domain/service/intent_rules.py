@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from app.contexts.consultation.domain.model.qa_type import HealthObject, QaType
@@ -50,6 +51,10 @@ DEPARTMENT_INTENT_KEYWORDS: tuple[str, ...] = (
 # 询问「能不能吃」时用的许可词。「能不能吃」「可以吃吗」「能吃水果吗」这类说法
 # 中间往往夹着具体食物，光靠枚举关键词会漏（「能吃」后面跟「水果吗」就匹配不上
 # 「能吃吗」），所以再配合疑问语气判断，见 asks_eat_permission。
+#
+# 注意：这里只放「许可/能力」词（能不能 / 可以 / 能 / 能否），不放「适合吃 / 宜吃」。
+# 后者是明确的推荐诉求（见 DISEASE_DO_EAT 规则），若混进许可词就会让
+# 「感冒适合吃什么」被误判成忌口查询（业务规则 10.1.2 要求它走推荐一侧）。
 EAT_PERMISSION_HINTS: tuple[str, ...] = (
     "能不能吃",
     "可不可以吃",
@@ -57,15 +62,74 @@ EAT_PERMISSION_HINTS: tuple[str, ...] = (
     "能不能食用",
     "能吃",
     "可以吃",
-    "适合吃",
-    "宜吃",
 )
 
 # 这些是「禁忌」的陈述或问法，不是「允许性」疑问，不能被 asks_eat_permission 抢走
 EAT_LIMIT_HINTS: tuple[str, ...] = ("不能吃", "不可以吃", "不宜吃", "不适合吃", "避免吃", "忌吃")
 
-# 疑问语气收尾。中文问句的标点常被省略，所以标点先剥掉再判断
-QUESTION_TAILS: tuple[str, ...] = ("吗", "么", "呢")
+# 疑问语气助词。注意「什么」结尾的「么」是疑问代词、不是语气助词——
+# 「能吃什么」问的是可选范围（推荐），不是许可性疑问，不能被当成「…吗」。
+YES_NO_PARTICLES: tuple[str, ...] = ("吗", "呢")
+WH_QUESTION_TAIL = "什么"
+
+
+def _ends_with_yes_no_particle(text: str) -> bool:
+    """句尾是不是「…吗 / …呢」这类是非问，或「能吃么」这种把「么」当「吗」用的说法。
+
+    排除「什么」：「吃点什么 / 能吃什么 / 吃什么」是在问可选范围，属推荐侧，
+    不能因为末尾带「么」就被许可判定抢走。
+    """
+    if not text:
+        return False
+    if text.endswith(WH_QUESTION_TAIL):
+        return False
+    return text.endswith(YES_NO_PARTICLES) or text.endswith("么")
+
+# 人群限定词。同一人群的多种说法展开成一组，检索与依据准入都按这组同义词判断。
+# 「孕妇」和「高血压」不是同义词，任何情况下都不能互相替代——这是人群类问题
+# 被挂到高血压论文上的直接原因，所以人群要作为独立维度参与匹配，而不是被丢掉。
+POPULATION_ALIASES: dict[str, tuple[str, ...]] = {
+    "孕妇": ("孕妇", "孕期", "妊娠期", "妊娠", "怀孕", "准妈妈", "孕妈"),
+    "哺乳期": ("哺乳期", "哺乳", "产妇", "产后"),
+    "婴幼儿": ("婴幼儿", "婴儿", "宝宝", "新生儿"),
+    "儿童": ("儿童", "小孩", "孩子", "幼儿", "小儿"),
+    "老年人": ("老年人", "老人", "老年"),
+}
+
+# 「能吃杏仁吗」里的杏仁夹在许可词和疑问词中间，枚举食物名永远列不全。
+# 只抽句尾「许可词 + 名词性片段」，用来判断本轮是否自带对象。
+_EAT_OBJECT = re.compile(
+    r"(?:能不能吃|可不可以吃|能不能食用|能否吃|可以吃|能吃|食用|吃)"
+    r"(?!吗|么|呢|吧)([\u4e00-\u9fa5]{1,12}?)"
+    r"(?:吗|么|呢|吧)?[？?。!！]?\s*$"
+)
+
+
+def population_terms(text: str) -> tuple[str, ...]:
+    """本轮出现的人群词 → 展开后的同义词组（去重）。"""
+    found: list[str] = []
+    for aliases in POPULATION_ALIASES.values():
+        # 命中任一说法就把这一人群的全部说法都带进来：用户说「孕妈」，
+        # 文献里写的是「妊娠期」，两边也要能对上。
+        if any(alias in (text or "") for alias in aliases):
+            found.extend(aliases)
+    return tuple(dict.fromkeys(found))
+
+
+def eat_object(text: str) -> str | None:
+    """抽出「能吃 X 吗」里的 X。只认句尾结构，避免把「吃了吗」误判成自带对象。"""
+    matched = _EAT_OBJECT.search((text or "").strip())
+    return matched.group(1) if matched else None
+
+
+def is_population_self_contained(text: str) -> bool:
+    """人群限定 + 本轮自带对象 = 完整的新主题，不该再借上一轮的疾病。
+
+    「那孕妇能吃吗」只给了人群、没给对象，仍是追问，沿袭上一轮；
+    「孕妇能吃杏仁吗」两样都点明了，再拼上一轮的高血压就会把人群和疾病错误绑定。
+    """
+    return bool(population_terms(text)) and bool(eat_object(text))
+
 
 # 以「疾病」为主语时的意图判定，从上到下依次匹配，命中即停。
 DISEASE_INTENT_RULES: tuple[IntentRule, ...] = (
@@ -131,6 +195,24 @@ PRODUCER_INTENT_KEYWORDS: tuple[str, ...] = (
     "什么厂家",
 )
 
+# 以「药品」为主语：用户想知道这个药治什么病（适应症 / 主治）。
+# 和厂商词一样，只认「明确在问疗效」的说法，不把「有什么副作用」算进来。
+INDICATION_INTENT_KEYWORDS: tuple[str, ...] = (
+    "治什么病",
+    "治哪些病",
+    "治疗什么",
+    "治疗哪些",
+    "主治",
+    "适应症",
+    "适应证",
+    "用来治",
+    "用于治疗",
+    "能治",
+    "治啥",
+    "管什么",
+    "有什么功效",
+)
+
 # 建议类诉求：用户要的是「怎么办」，而不是「查某个字段」（FR-021）。
 # 图谱里没有「改善办法」「注意事项」这类字段，硬套 10.2 的默认问法一定答偏：
 # 「失眠有什么办法改善」会被答成「失眠可能相关的疾病」。
@@ -154,6 +236,30 @@ ADVICE_KEYWORDS: tuple[str, ...] = (
     "生活上注意",
 )
 
+# 「这个症状该治/怎么治」也是最常见的建议类问法。它们同时是疾病的意图词
+# （见 DISEASE_INTENT_RULES 里的「治疗方式」），所以在症状主语下单独收一份：
+# 疾病问「怎么治」有 cure_way 字段可查，症状没有，只能走处理建议。
+TREATMENT_ADVICE_KEYWORDS: tuple[str, ...] = (
+    "怎么治",
+    "如何治",
+    "怎么治疗",
+    "如何治疗",
+    "治疗方法",
+    "治疗方式",
+    "怎么改善",
+    "如何改善",
+    "怎么缓解",
+    "如何缓解",
+    "怎么护理",
+    "如何处理",
+)
+
+# 症状 + 这些诉求时，图谱的「症状→疾病」答不了（用户要的是处理建议，
+# 不是一串病名），也不能只丢给文献——文献没有对应语料时就会答「查不到」。
+# 这类问题走 SYMPTOM_ADVICE：可能相关的疾病 + 建议就诊科室。
+SYMPTOM_ADVICE_KEYWORDS: tuple[str, ...] = ADVICE_KEYWORDS + TREATMENT_ADVICE_KEYWORDS
+
+
 # 各对象在「没说清意图」时的默认问法（业务规则 10.2）
 DEFAULT_INTENT: dict[HealthObject, QaType] = {
     HealthObject.SYMPTOM: QaType.SYMPTOM_TO_DISEASE,
@@ -162,6 +268,8 @@ DEFAULT_INTENT: dict[HealthObject, QaType] = {
     HealthObject.CHECK: QaType.CHECK_TO_DISEASE,
     HealthObject.FOOD: QaType.FOOD_RECOMMEND_DISEASE,
     HealthObject.DEPARTMENT: QaType.DEPARTMENT_TO_DISEASE,
+    # 后台新注册的实体类型暂无固定问答：交给开放式检索（TC-074）
+    HealthObject.OTHER: QaType.OPEN_QUESTION,
 }
 
 
@@ -175,6 +283,30 @@ def detect_disease_intent(text: str) -> QaType | None:
     for rule in DISEASE_INTENT_RULES:
         if rule.matches(text):
             return rule.qa_type
+    return None
+
+
+# 「宜吃」与「忌吃」同时出现时的并列意图判定。
+# 关键是要和裸「吃什么」区分开：「感冒不能吃什么」里的「吃什么」并不是在问推荐，
+# 只是「不能吃＋什么」的组合，不能因此多查一路宜吃。所以推荐侧只认带明确推荐倾向
+# 的说法（适合/宜/推荐/…好），忌口侧只认明确的禁忌说法。
+_FOOD_RECOMMEND_ONLY: tuple[str, ...] = ("吃什么好", "适合吃", "推荐吃", "宜吃", "吃点什么")
+_FOOD_LIMIT_ONLY: tuple[str, ...] = ("不能吃", "不可以吃", "不适合吃", "不宜吃", "忌吃", "忌口", "避免吃")
+
+
+def detect_disease_food_secondary(qa_type: QaType | None, text: str) -> QaType | None:
+    """疾病饮食问法里是否还顺带问了另一侧（宜吃 ⇄ 忌吃）。
+
+    业务规则 10.1 要求推荐与限制不能混淆；当一句话同时点名两侧
+    （「感冒适合吃什么、又有哪些不能吃」），就把没被选为主问法的另一侧
+    记进 secondary，交给并列问句链路各查一次。单侧问法返回 None，行为不变。
+    """
+    if not text:
+        return None
+    if qa_type is QaType.DISEASE_NO_EAT and any(w in text for w in _FOOD_RECOMMEND_ONLY):
+        return QaType.DISEASE_DO_EAT
+    if qa_type is QaType.DISEASE_DO_EAT and any(w in text for w in _FOOD_LIMIT_ONLY):
+        return QaType.DISEASE_NO_EAT
     return None
 
 
@@ -196,7 +328,7 @@ def asks_eat_permission(text: str) -> bool:
         return False
     if not any(hint in cleaned for hint in EAT_PERMISSION_HINTS):
         return False
-    return cleaned.endswith(QUESTION_TAILS) or any(
+    return _ends_with_yes_no_particle(cleaned) or any(
         word in cleaned for word in ("能不能", "可不可以", "能否")
     )
 
@@ -208,3 +340,34 @@ def asks_for_producer(text: str) -> bool:
     陈述式也能命中。判定范围由调用方按本轮 / 整句分别传入。
     """
     return any(word in (text or "") for word in PRODUCER_INTENT_KEYWORDS)
+
+
+def asks_for_indication(text: str) -> bool:
+    """是不是在问「这个药能治什么病」——与厂商词对称的一侧。
+
+    单独出现时仍走默认的「药品—疾病」问法；只有和厂商词同时出现，
+    调用方才会把这句话拆成两个问题分别作答。
+    """
+    return any(word in (text or "") for word in INDICATION_INTENT_KEYWORDS)
+
+
+def first_keyword_index(text: str, keywords: tuple[str, ...]) -> int:
+    """这句话里最早出现的关键词位置，没出现返回 -1。
+
+    并列问句要按「谁先说」决定主问题：先说「治什么病」就先用疾病作答，
+    先说「哪些厂商」就先答厂商。只判有没有不够用。
+    """
+    positions = [text.find(word) for word in keywords if text and word in text]
+    return min(positions) if positions else -1
+
+
+def asks_symptom_advice(text: str) -> bool:
+    """症状主语下是不是在问「那该怎么办」。
+
+    和疾病主语的处理方式不同：疾病有 cure_way / prevent 字段可以承接，
+    症状没有任何属性字段，只能组合作答（症状→疾病→科室）。
+    因此这里把「怎么办」「怎么治疗」「怎么缓解」统一收进来，
+    避免同一个诉求因措辞不同走进两条链路、最后都答「查不到」。
+    """
+    return any(word in (text or "") for word in SYMPTOM_ADVICE_KEYWORDS)
+

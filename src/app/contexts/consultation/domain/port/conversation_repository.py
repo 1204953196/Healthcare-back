@@ -25,13 +25,19 @@ class ConversationRepository(Protocol):
         self,
         limit: int = 30,
         operator: str = "",
+        keyword: str = "",
+        offset: int = 0,
     ) -> list[Conversation]:
         """按最近活动倒序，只返回真正聊过的会话（至少 1 轮）。
 
-        operator 非空时只看这个人的会话。
+        operator 非空时只看这个人的会话；keyword 模糊匹配标题与最近一问。
         0 轮的会话是「点了新建但没提问」留下的空壳，列出来只是噪音；
         用户真要找回它也只需知道 id，详情接口照常可取。
         """
+        ...
+
+    def count_recent(self, operator: str = "", keyword: str = "") -> int:
+        """当前筛选条件下的会话总数，用于服务端分页。"""
         ...
 
     def delete(self, conversation_id: str) -> None:

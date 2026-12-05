@@ -17,6 +17,11 @@ from app.contexts.management.domain.service.password import (
     validate_username,
     verify_password,
 )
+from app.contexts.management.domain.service.permissions import (
+    ROLE_MANAGER,
+    effective_permissions,
+    normalize_permissions,
+)
 from app.shared.errors import (
     AdminAccountExistsError,
     AdminAuthError,
@@ -85,7 +90,9 @@ class LoginAdmin:
             username=admin.username,
             display_name=admin.display_name,
             role=admin.role,
+            permissions=effective_permissions(admin.role, admin.permissions),
             source="session",
+            admin_id=admin.admin_id,
         )
         self._audit.append(
             "admin.login", "admin", admin.admin_id, {"username": admin.username}, admin.username
@@ -142,18 +149,29 @@ class CreateAdmin:
         self._admins = admins
         self._audit = audit
 
-    def execute(self, username: str, password: str, display_name: str = "", role: str = "admin") -> Admin:
+    def execute(
+        self,
+        username: str,
+        password: str,
+        display_name: str = "",
+        permissions: tuple[str, ...] | list[str] | None = None,
+    ) -> Admin:
         name = validate_username(username)
         password_hash = hash_password(password)
         if self._admins.find_by_username(name) is not None:
             raise AdminAccountExistsError()
+
+        granted = normalize_permissions(permissions)
+        if not granted:
+            raise ValueError("至少需要为用户分配一个功能权限。")
 
         now = datetime.now()
         admin = Admin(
             admin_id=uuid.uuid4().hex,
             username=name,
             display_name=display_name.strip() or name,
-            role=role.strip() or "admin",
+            role=ROLE_MANAGER,
+            permissions=granted,
             password_hash=password_hash,
             is_active=True,
             created_at=now,
@@ -195,6 +213,7 @@ class ResetAdminPassword:
             username=admin.username,
             display_name=admin.display_name,
             role=admin.role,
+            permissions=admin.permissions,
             password_hash=password_hash,
             is_active=admin.is_active,
             created_at=admin.created_at,

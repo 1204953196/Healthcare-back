@@ -17,10 +17,10 @@ docs/*.pdf 经 app.ingest 切片、向量化后写入这里；每次提问都从
 
 1. **门槛仍只看 dense 余弦分**（min_score / mixed_min_score 是照余弦标定的）。
    融合分只决定排序，避免换检索模式就得整套重标阈值。BM25 独有命中会在
-   稀疏检索时顺带取回 vector 字段，现算余弦，供诊断与 sparse_min_score 使用；
-   走稀疏名额的块则明确豁免 dense 门槛——这正是 recall@k 标定要解决的问题。
-2. **稀疏名额是有上限的配额，不是白送的位置**。它占 top_k 里的槽位，
-   只取融合排名最高的 BM25 独有命中，且可用 sparse_min_score 兜底质量。
+   稀疏检索时顺带取回 vector 字段，现算余弦。
+2. **余弦相似度低于 60% 的资料一律不进答案**（MIN_COSINE_SIMILARITY 硬门槛）。
+   这是业务规则，不能通过配置/环境变量调低。稀疏名额与相邻块扩展也得遵守：
+   前者仍要过 60% 余弦下限，后者用自己的向量现算余弦，不能继承锚点分数蒙混过关。
 3. **旧索引自动回退**。升级前建的集合没有 sparse 字段，检索时自动退回 dense
    单路并在 /health 里提示重建；BM25 查询失败同样回退，绝不因增强路故障中断问答。
 4. **永不抛异常**。任何异常转成 trace.degraded / reason，上层决定降级话术。
@@ -33,11 +33,12 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
 
-from app.config import PROJECT_ROOT, RagConfig
+from app.config import PROJECT_ROOT, RagConfig, get_settings, resolve_project_path
 from app.contexts.consultation.domain.model.retrieval import (
     RetrievalQuery,
     RetrievalResult,
@@ -48,8 +49,13 @@ from app.contexts.consultation.domain.port.health import DependencyStatus
 from app.contexts.consultation.infrastructure.embedding import EmbeddingModel
 from app.contexts.consultation.infrastructure.index_manifest import IndexManifest, UNKNOWN_VERSION
 from app.contexts.consultation.infrastructure.pdf_loader import TextChunk
+from app.contexts.consultation.infrastructure.pdf_cleaner import CLEANING_VERSION
 
 logger = logging.getLogger(__name__)
+
+# 业务硬门槛：向量库里与问题余弦相似度低于 60% 的资料不进答案。
+# 不随 min_score / sparse_min_score / 管理端配置变化，任何入选通道都要过这一关。
+MIN_COSINE_SIMILARITY = 0.60
 
 INSERT_BATCH = 256
 OUTPUT_FIELDS = ["text", "doc_id", "doc_title", "page", "chunk_seq"]
@@ -68,8 +74,9 @@ HYBRID_SCHEMA = "hybrid-dense-bm25-jieba-v2"
 # Milvus Lite 支持的中文 tokenizer（需安装 jieba）；standard 为中文不分词
 BM25_ANALYZER = {"tokenizer": "jieba"}
 
-# 语料目录。和 app.ingest 用的是同一个位置——索引「应该覆盖哪些文件」以它为准
-DOCS_DIR = PROJECT_ROOT / "docs"
+# 语料目录。和 app.ingest 用的是同一个位置——索引「应该覆盖哪些文件」以它为准；
+# 目录被移走时通过 LITERATURE_SOURCE_DIR 指向新位置，漂移检查也不会误报。
+DOCS_DIR = resolve_project_path(get_settings().rag.source_dir)
 
 
 class MilvusRetriever:
@@ -88,6 +95,65 @@ class MilvusRetriever:
         self._hybrid_capable: bool | None = None
         # 建库时实际用的 analyzer，写进清单版本指纹，便于 /health 说明
         self._analyzer: str = "standard"
+        # 客户端 / 集合加载都可能被「预热线程」和「第一个真实请求」同时触发。
+        # 用可重入锁：_ensure_loaded 内部会再调 _client_instance，同一线程要能重入。
+        self._init_lock = threading.RLock()
+
+    def warmup(self, attempts: int = 3) -> int:
+        """预热：加载向量模型、装载集合、跑一次 dense + BM25 检索。
+
+        为什么值得单独做：这些都藏在第一次检索的懒加载里。实测进程刚起来时
+        第一个问题要等 10~18 秒（模型 7 秒 + jieba 分词器 1 秒 + 索引装载），
+        和问题本身毫无关系，用户只会觉得「这个系统很慢」。启动后台跑一次，
+        首问就回到正常的几百毫秒。
+
+        Milvus Lite 是单进程独占的：开发态 `--reload` 重启时，旧进程可能还没
+        释放数据目录锁，新进程这一次预热就会失败（表现为「首个问题慢一点」）。
+        所以这里退避重试几次，把这类重启竞态吃掉。
+
+        返回预热耗时（毫秒），失败返回负数。
+        """
+        started = time.perf_counter()
+        for attempt in range(1, max(1, attempts) + 1):
+            try:
+                client = self._client_instance()
+                if not client.has_collection(self._config.collection):
+                    logger.info("向量索引尚未构建，跳过检索预热")
+                    return 0
+                self._ensure_loaded()
+                # 真跑一次检索：既让模型跑完首帧，也让 Milvus 的 jieba 分词器初始化好
+                vector = self._embedding.encode_one("预热")
+                self._search_dense(client, vector, 1)
+                if self._effective_mode(client) == "hybrid":
+                    self._search_sparse(client, "预热", 1)
+            except Exception as exc:
+                if attempt >= attempts:
+                    logger.warning(
+                        "文献检索预热失败，首个问题会慢一些（不影响作答）：%s", exc
+                    )
+                    return -_elapsed_ms(started)
+                logger.info(
+                    "预热第 %s 次失败，%s 秒后重试（通常是重启时向量库锁还没释放）：%s",
+                    attempt,
+                    2 * attempt,
+                    exc,
+                )
+                # 失败了要重连：客户端持有的是打不开的数据目录，不重建永远失败
+                self._client = None
+                self._loaded = False
+                self._hybrid_capable = None
+                time.sleep(2 * attempt)
+                continue
+
+            elapsed = _elapsed_ms(started)
+            logger.info("文献检索预热完成：%sms", elapsed)
+            return elapsed
+        return -_elapsed_ms(started)
+
+    def configure(self, *, top_k: int | None = None) -> None:
+        """管理端修改 top_k 后立即调整召回截断数量。"""
+        if top_k is not None:
+            object.__setattr__(self._config, "top_k", max(1, int(top_k)))
 
     # ------------------------------------------------------------------ 元信息
     @property
@@ -99,6 +165,66 @@ class MilvusRetriever:
     def configured_mode(self) -> str:
         """配置里的检索模式，只认 hybrid / dense。"""
         return "hybrid" if str(self._config.retrieval_mode).strip().lower() == "hybrid" else "dense"
+
+    def indexed_entities(self) -> tuple[set[str], set[str]]:
+        """一次查询同时取回已入库文献的 doc_id 与 doc_title。
+
+        管理端列表按 doc_id 在 MySQL 里过滤、分页，避免先取回全表再在内存里筛。
+        """
+        client = self._client_instance()
+        if not client.has_collection(self._config.collection):
+            return set(), set()
+        self._ensure_loaded()
+        rows = client.query(
+            collection_name=self._config.collection,
+            filter="",
+            output_fields=["doc_id", "doc_title"],
+            limit=16384,
+        )
+        ids = {str(row["doc_id"]) for row in rows if row.get("doc_id")}
+        names = {str(row["doc_title"]) for row in rows if row.get("doc_title")}
+        return ids, names
+
+    def indexed_documents(self) -> set[str]:
+        """从向量库本身读出已入库的文献名（doc_title，即不含扩展名的文件名）。"""
+        return self.indexed_entities()[1]
+
+    def list_chunks(self, doc_id: str) -> list[dict]:
+        """按文档标识取出全部切片正文，供管理端核对分段信息。
+
+        单篇文献的切片量远小于全库，一次取出后按 chunk_seq 排序即可；
+        查询失败按检索器惯例降级为空列表，不阻断管理端页面。
+        """
+        if not doc_id:
+            return []
+        try:
+            client = self._client_instance()
+            if not client.has_collection(self._config.collection):
+                return []
+            self._ensure_loaded()
+            rows = client.query(
+                collection_name=self._config.collection,
+                filter=f"doc_id == {json.dumps(doc_id)}",
+                output_fields=["id", "doc_id", "doc_title", "page", "chunk_seq", "text"],
+                limit=16384,
+            )
+        except Exception:
+            logger.warning("查询文献切片失败：%s", doc_id, exc_info=True)
+            return []
+
+        chunks = [
+            {
+                "chunk_id": str(row.get("id") or ""),
+                "doc_id": str(row.get("doc_id") or doc_id),
+                "doc_title": str(row.get("doc_title") or ""),
+                "page": int(row.get("page") or 0),
+                "chunk_seq": int(row.get("chunk_seq") or 0),
+                "text": str(row.get("text") or ""),
+            }
+            for row in rows
+        ]
+        chunks.sort(key=lambda item: item["chunk_seq"])
+        return chunks
 
     def describe(self) -> dict:
         """给健康检查 / 管理接口看的索引概况。"""
@@ -119,6 +245,7 @@ class MilvusRetriever:
             "built_at": manifest.built_at,
             "retrieval_mode": manifest.extra.get("retrieval_mode", self.configured_mode),
             "schema": manifest.extra.get("schema", "dense-v0"),
+            "cleaning": manifest.extra.get("cleaning", "legacy"),
             "fusion": manifest.extra.get("fusion", self._config.fusion),
             "rrf_k": manifest.extra.get("rrf_k", self._config.rrf_k),
             "sparse_reserve": manifest.extra.get("sparse_reserve", self._config.sparse_reserve),
@@ -258,7 +385,7 @@ class MilvusRetriever:
         if cfg.neighbor_expand and chunks:
             # 扩展自己会按 top_k + 2×expand 收敛，这里不能再截回 top_k，
             # 否则刚补上的相邻块会被整段砍掉（等于没扩）
-            chunks = self._expand_neighbors(client, chunks, query)
+            chunks = self._expand_neighbors(client, chunks, query, vector)
         else:
             chunks = chunks[: cfg.top_k]
 
@@ -357,6 +484,8 @@ class MilvusRetriever:
                     else ("hybrid-dense-bm25-v1" if self._hybrid_capable else "dense-v0")
                 ),
                 "analyzer": self._analyzer,
+                # 切片清洗规则版本：规则升级后旧索引必须重建，版本指纹随之变化
+                "cleaning": CLEANING_VERSION,
                 "retrieval_mode": self.configured_mode,
                 "fusion": str(self._config.fusion).strip().lower(),
                 "rrf_k": self._config.rrf_k,
@@ -459,9 +588,17 @@ class MilvusRetriever:
         return chunks
 
     def _expand_neighbors(
-        self, client, kept: list[RetrievedChunk], query: RetrievalQuery
+        self,
+        client,
+        kept: list[RetrievedChunk],
+        query: RetrievalQuery,
+        query_vector: list[float],
     ) -> list[RetrievedChunk]:
-        """取锚点块前后各一块，补齐被切断的上下文。失败不影响主结果。"""
+        """取锚点块前后各一块，补齐被切断的上下文。失败不影响主结果。
+
+        扩展块按自己的文本现算余弦，低于 60% 的直接丢掉；继承锚点分数
+        只用于排序，不能拿来当它贴题的证明。
+        """
         wanted: list[str] = []
         for chunk in kept[: self._config.top_k]:
             doc_id, seq = _split_chunk_id(chunk.chunk_id)
@@ -486,9 +623,17 @@ class MilvusRetriever:
 
         existing = {chunk.chunk_id for chunk in kept}
         anchor_score = {chunk.chunk_id: chunk.score for chunk in kept}
+        try:
+            vectors = self._embedding.encode([row.get("text") or "" for row in rows])
+        except Exception:
+            logger.warning("相邻块相似度计算失败，已跳过：%s", query.original)
+            return kept
+        if len(vectors) != len(rows):
+            logger.warning("相邻块向量数不匹配，已跳过扩展：%s", query.original)
+            return kept
         neighbors: list[RetrievedChunk] = []
 
-        for row in rows:
+        for row, vector in zip(rows, vectors):
             chunk_id = str(row.get("id") or "")
             if not chunk_id or chunk_id in existing:
                 continue
@@ -503,6 +648,9 @@ class MilvusRetriever:
                 ),
                 default=0.0,
             )
+            cosine = _cosine(query_vector, vector)
+            if cosine < MIN_COSINE_SIMILARITY:
+                continue
             neighbors.append(
                 RetrievedChunk(
                     chunk_id=chunk_id,
@@ -511,7 +659,7 @@ class MilvusRetriever:
                     page=int(row.get("page") or 0),
                     text=(row.get("text") or "").strip(),
                     score=parent * 0.95,
-                    vector_score=parent,
+                    vector_score=cosine,
                     lexical_score=_lexical_score(query, row.get("text") or ""),
                     expanded=True,
                 )
@@ -595,8 +743,11 @@ class MilvusRetriever:
         """Milvus 的集合要先 load 进内存才能检索，且每个进程只需做一次。"""
         if self._loaded:
             return
-        self._client_instance().load_collection(self._config.collection)
-        self._loaded = True
+        with self._init_lock:
+            if self._loaded:
+                return
+            self._client_instance().load_collection(self._config.collection)
+            self._loaded = True
 
     def _load_manifest(self) -> IndexManifest | None:
         if self._manifest_loaded:
@@ -611,11 +762,13 @@ class MilvusRetriever:
 
     def _client_instance(self):
         if self._client is None:
-            from pymilvus import MilvusClient
+            with self._init_lock:
+                if self._client is None:
+                    from pymilvus import MilvusClient
 
-            uri = self._resolve_uri()
-            logger.debug("连接 Milvus Lite：%s", uri)
-            self._client = MilvusClient(uri=str(uri))
+                    uri = self._resolve_uri()
+                    logger.debug("连接 Milvus Lite：%s", uri)
+                    self._client = MilvusClient(uri=str(uri))
         return self._client
 
     def _resolve_uri(self) -> Path:
@@ -726,16 +879,17 @@ def _select(
 ) -> tuple[list[dict], int]:
     """门槛 + 稀疏名额 + top_k，返回 (最终记录, 实际用掉的名额数)。
 
-    绝对下限 / 相对最高分两道门槛仍只作用在 vector_score 上。sparse_reserve
-    是「BM25 独有命中的保底名额」：从没过 dense 门槛、但词法确实命中的块里
-    按融合分取前 N 个直接入选，占 top_k 里的槽位（不是额外追加）。这样药名、
-    检查名、编号这类字面对上而余弦偏低的片段不会因为换检索模式被整条丢掉。
-    sparse_min_score 是这些保底块的余弦下限，防止把明显无关的块塞进上下文。
+    绝对下限 / 相对最高分两道门槛仍只作用在 vector_score 上，且绝对下限
+    不会低于 MIN_COSINE_SIMILARITY（60% 硬门槛）。sparse_reserve 是
+    「BM25 独有命中的保底名额」：从词法确实命中的块里按融合分取前 N 个，
+    占 top_k 里的槽位（不是额外追加）；但它同样不能越过 60% 余弦硬门槛，
+    sparse_min_score 只能在此基础上再提高要求。
     """
     if not records:
         return [], 0
 
-    absolute = min_score if query.min_score is None else query.min_score
+    configured = min_score if query.min_score is None else query.min_score
+    absolute = max(MIN_COSINE_SIMILARITY, configured)
     best = max(record["vector_score"] for record in records)
     floor = max(absolute, best - score_margin)
 
@@ -759,7 +913,7 @@ def _select(
             if r["id"] not in passed_ids
             and r.get("sparse_only")
             and r["sparse_score"] > 0
-            and r["vector_score"] >= sparse_min_score
+            and r["vector_score"] >= max(MIN_COSINE_SIMILARITY, sparse_min_score)
         ]
         eligible.sort(key=lambda r: (r["score"], r["lexical"]), reverse=True)
         reserved = eligible[: min(sparse_reserve, top_k)]
@@ -823,8 +977,13 @@ def _text_of(record: dict) -> str:
 # --------------------------------------------------------------------------- #
 # 工具
 # --------------------------------------------------------------------------- #
+def make_chunk_id(doc_id: str, seq: int) -> str:
+    """块标识生成规则：Milvus 主键与 MySQL 切片映射表共用，避免两处漂移。"""
+    return f"{doc_id}:{seq:04d}"
+
+
 def _chunk_id(chunk: TextChunk) -> str:
-    return f"{chunk.doc_id or chunk.source}:{chunk.seq:04d}"
+    return make_chunk_id(chunk.doc_id or chunk.source, chunk.seq)
 
 
 def _split_chunk_id(chunk_id: str) -> tuple[str, int]:

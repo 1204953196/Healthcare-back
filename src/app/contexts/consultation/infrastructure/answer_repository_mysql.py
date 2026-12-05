@@ -30,18 +30,23 @@ TABLE = "qa_answer_records"
 INSERT_SQL = f"""
 INSERT INTO {TABLE}
     (answer_id, conversation_id, turn_index, interrupted,
-     question, answer, answer_status, reliability, notice, evidence_json,
-     operator, created_at)
+     question, answer, answer_status, reliability, notice, evidence_json, evidence_total,
+     rag_trace_json, grounding_json, used_model, operator, created_at)
 VALUES
     (%(answer_id)s, %(conversation_id)s, %(turn_index)s, %(interrupted)s,
      %(question)s, %(answer)s, %(answer_status)s, %(reliability)s, %(notice)s,
-     %(evidence_json)s, %(operator)s, %(created_at)s)
+     %(evidence_json)s, %(evidence_total)s, %(rag_trace_json)s, %(grounding_json)s,
+     %(used_model)s, %(operator)s, %(created_at)s)
 ON DUPLICATE KEY UPDATE
     answer = VALUES(answer),
     answer_status = VALUES(answer_status),
     reliability = VALUES(reliability),
     notice = VALUES(notice),
     evidence_json = VALUES(evidence_json),
+    evidence_total = VALUES(evidence_total),
+    rag_trace_json = VALUES(rag_trace_json),
+    grounding_json = VALUES(grounding_json),
+    used_model = VALUES(used_model),
     interrupted = VALUES(interrupted)
 """
 
@@ -69,6 +74,59 @@ class MySQLAnswerRepository:
             (conversation_id,),
         )
         return [self._to_answer(row) for row in rows]
+
+    def search(
+        self,
+        *,
+        keyword: str = "",
+        status: str = "",
+        reliability: str = "",
+        operator: str = "",
+        conversation_id: str = "",
+        created_from: datetime | None = None,
+        created_to: datetime | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[Answer]:
+        """管理端问答排查：按问题/回答、状态、提问人、会话与时间范围过滤。"""
+        where, params = _build_filters(
+            keyword=keyword,
+            status=status,
+            reliability=reliability,
+            operator=operator,
+            conversation_id=conversation_id,
+            created_from=created_from,
+            created_to=created_to,
+        )
+        safe_limit = max(1, min(int(limit), 200))
+        rows = self._client.query(
+            f"SELECT * FROM {TABLE}{where} ORDER BY created_at DESC LIMIT %s OFFSET %s",
+            (*params, safe_limit, max(0, int(offset))),
+        )
+        return [self._to_answer(row) for row in rows]
+
+    def count_search(
+        self,
+        *,
+        keyword: str = "",
+        status: str = "",
+        reliability: str = "",
+        operator: str = "",
+        conversation_id: str = "",
+        created_from: datetime | None = None,
+        created_to: datetime | None = None,
+    ) -> int:
+        where, params = _build_filters(
+            keyword=keyword,
+            status=status,
+            reliability=reliability,
+            operator=operator,
+            conversation_id=conversation_id,
+            created_from=created_from,
+            created_to=created_to,
+        )
+        row = self._client.query_one(f"SELECT COUNT(*) AS total FROM {TABLE}{where}", params)
+        return int(row["total"]) if row else 0
 
     def delete_by_conversation(self, conversation_id: str) -> int:
         return self._client.execute(
@@ -104,8 +162,18 @@ class MySQLAnswerRepository:
                 ],
                 ensure_ascii=False,
             ),
+            # 真实命中总数必须一起落库：历史会话再打开时，「另有 N 项未列出」
+            # 和「查看更多」都靠它，不能只存展示出来的那 30 条。
+            "evidence_total": answer.evidence.total,
             "operator": answer.operator or None,
             "created_at": answer.created_at or datetime.now(),
+            "rag_trace_json": (
+                json.dumps(answer.rag_trace, ensure_ascii=False) if answer.rag_trace else None
+            ),
+            "grounding_json": (
+                json.dumps(answer.grounding, ensure_ascii=False) if answer.grounding else None
+            ),
+            "used_model": 1 if answer.used_model else 0,
         }
 
     @staticmethod
@@ -120,16 +188,72 @@ class MySQLAnswerRepository:
             status=AnswerStatus(row["answer_status"]),
             reliability=Reliability(row["reliability"]),
             notice=row.get("notice") or "",
-            evidence=_decode_evidence(row.get("evidence_json")),
+            evidence=_decode_evidence(row.get("evidence_json"), row.get("evidence_total")),
             operator=row.get("operator") or "",
             created_at=row.get("created_at"),
+            rag_trace=_decode_mapping(row.get("rag_trace_json")),
+            grounding=_decode_mapping(row.get("grounding_json")),
+            used_model=bool(row.get("used_model")),
         )
 
 
-def _decode_evidence(raw: str | None) -> EvidenceBundle:
+def _build_filters(
+    *,
+    keyword: str = "",
+    status: str = "",
+    reliability: str = "",
+    operator: str = "",
+    conversation_id: str = "",
+    created_from: datetime | None = None,
+    created_to: datetime | None = None,
+) -> tuple[str, tuple]:
+    clauses: list[str] = []
+    params: list = []
+    needle = (keyword or "").strip()
+    if needle:
+        clauses.append("(question LIKE %s OR answer LIKE %s OR answer_id LIKE %s)")
+        like = f"%{needle}%"
+        params.extend([like, like, like])
+    if (status or "").strip():
+        clauses.append("answer_status = %s")
+        params.append(status.strip())
+    if (reliability or "").strip():
+        clauses.append("reliability = %s")
+        params.append(reliability.strip())
+    if (operator or "").strip():
+        clauses.append("operator = %s")
+        params.append(operator.strip())
+    if (conversation_id or "").strip():
+        clauses.append("conversation_id = %s")
+        params.append(conversation_id.strip())
+    if created_from is not None:
+        clauses.append("created_at >= %s")
+        params.append(created_from)
+    if created_to is not None:
+        clauses.append("created_at <= %s")
+        params.append(created_to)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where, tuple(params)
+
+
+def _decode_mapping(raw: str | None) -> dict:
+    """解析 JSON 对象字段；历史脏数据按空对象处理，不影响整条记录。"""
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning("JSON 字段解析失败，已忽略：%r", str(raw)[:50])
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _decode_evidence(raw: str | None, total: int | None = None) -> EvidenceBundle:
     """解析证据字段。历史脏数据不该让整条记录读不出来。"""
     if not raw:
-        return EvidenceBundle()
+        return EvidenceBundle(total=total)
 
     try:
         items = json.loads(raw)
@@ -152,5 +276,6 @@ def _decode_evidence(raw: str | None) -> EvidenceBundle:
                 verified=bool(item.get("verified", True)),
             )
             for item in items
-        ]
+        ],
+        total=int(total) if total is not None else None,
     )

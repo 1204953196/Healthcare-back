@@ -2,6 +2,9 @@
 
 没开持久化时用它顶上——问答照样能跑，只是重启后记录没了。
 测试里也直接用它，不依赖 MySQL。
+
+max_items 用于「持久化开启时的降级镜像」：内存里的副本只是兜底，不能让
+长时间运行的服务因镜像而无限增长；超出后按创建时间淘汰最旧的记录。
 """
 
 from __future__ import annotations
@@ -12,11 +15,19 @@ from app.contexts.consultation.domain.model.answer import Answer
 
 
 class InMemoryAnswerRepository:
-    def __init__(self) -> None:
+    def __init__(self, max_items: int | None = None) -> None:
         self._items: dict[str, Answer] = {}
+        self._max_items = max_items if max_items and max_items > 0 else None
 
     def save(self, answer: Answer) -> None:
         self._items[answer.answer_id] = answer
+        if self._max_items is not None and len(self._items) > self._max_items:
+            overflow = len(self._items) - self._max_items
+            oldest = sorted(
+                self._items.values(), key=lambda item: item.created_at or datetime.min
+            )[:overflow]
+            for item in oldest:
+                self._items.pop(item.answer_id, None)
 
     def get(self, answer_id: str) -> Answer | None:
         return self._items.get(answer_id)

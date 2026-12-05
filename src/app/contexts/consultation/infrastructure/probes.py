@@ -66,10 +66,64 @@ class MySQLProbe:
 
 
 # 表结构要求与 initdb 保持一致；这里单独写一份是为了让探针不依赖 CLI 模块。
-REQUIRED_TABLES = ("conversations", "qa_answer_records")
+REQUIRED_TABLES = (
+    "conversations",
+    "qa_answer_records",
+    "management_admins",
+    "management_admin_sessions",
+    "management_knowledge_changes",
+    "management_node_changes",
+    "management_relation_changes",
+    "management_documents",
+    "management_config_overrides",
+    "management_audit_logs",
+)
 REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
-    "qa_answer_records": ("conversation_id", "turn_index", "interrupted"),
+    "qa_answer_records": (
+        "conversation_id",
+        "turn_index",
+        "interrupted",
+        "rag_trace_json",
+        "grounding_json",
+        "used_model",
+    ),
 }
+
+
+class LLMProbe:
+    """大模型状态探针。
+
+    真正的可用性要发一次请求才能确认，但健康检查不能被 20 秒超时拖住，也不该
+    每次刷新都产生调用费用。因此这里只读生成器的本地状态：是否配置、当前模型、
+    熔断是否打开。熔断打开时说明连续失败已经发生，标成异常即可。
+    """
+
+    name = "大模型(DeepSeek)"
+
+    def __init__(self, generator) -> None:
+        self._generator = generator
+
+    def check(self) -> DependencyStatus:
+        status = getattr(self._generator, "status", None)
+        if not callable(status):
+            return DependencyStatus(self.name, True, "生成器未提供状态接口")
+        try:
+            info = status()
+        except Exception:
+            logger.warning("读取模型状态失败", exc_info=True)
+            return DependencyStatus(self.name, False, "无法读取模型状态")
+
+        if not info.get("configured"):
+            return DependencyStatus(self.name, True, "未配置密钥，使用模板回答")
+        if info.get("circuit_open"):
+            return DependencyStatus(
+                self.name,
+                False,
+                f"熔断中（连续失败 {info.get('failures', 0)} 次，模型={info.get('model', '')}）",
+            )
+        return DependencyStatus(
+            self.name, True, f"模型={info.get('model', '')}，熔断关闭"
+        )
 
 
 class SchemaProbe:

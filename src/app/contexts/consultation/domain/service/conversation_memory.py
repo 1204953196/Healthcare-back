@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.contexts.consultation.domain.service.intent_rules import is_population_self_contained
+
 # 指代词。中文没有词边界，「其它」里的「它」要单独排掉，否则「其它注意事项」
 # 会被误判成追问。这类误判的代价只是多带上一轮问题，不至于答错，所以规则可以粗一点。
 PRONOUN_HINTS: tuple[str, ...] = (
@@ -61,7 +63,18 @@ FALSE_FRIENDS: tuple[str, ...] = ("其它", "其他", "他汀", "它项")
 # 分类器（QuestionClassifier）靠它把两段拆开：意图只看本轮，
 # 实体与主题看整句——这是多轮里最容易出错的一处，所以把分隔符放在这里，
 # 让「拼」和「拆」共用同一个常量，而不是各自 split(" ")。
-ANCHOR_SEPARATOR = " "
+#
+# 为什么不是空格？因为用户自己会打空格：「我今天头很晕 这是怎么啦」。
+# 用空格当分隔符时，这句话被拆成「主题句=我今天头很晕」+「追问=这是怎么啦」，
+# 前半句（真正的主诉）在改写检索串时被整段丢掉，问题于是被判成「没听懂」。
+# 这里改用用户打不出来的控制字符（U+001F 单元分隔符），
+# 内部拼接永远不会和用户输入撞上。
+ANCHOR_SEPARATOR = "\u001f"
+
+
+def join_anchor(anchor: str, text: str) -> str:
+    """把「主题句」和「本轮追问」拼成一句。拼与拆必须共用同一个分隔符。"""
+    return f"{anchor}{ANCHOR_SEPARATOR}{text}"
 
 
 def split_anchor(text: str) -> tuple[str, str]:
@@ -99,6 +112,13 @@ class ConversationMemory:
         self._max_turns = max(1, max_turns)
         self._char_budget = max(200, char_budget)
 
+    def configure(self, *, max_turns: int | None = None, char_budget: int | None = None) -> None:
+        """管理端修改多轮参数后立即生效。"""
+        if max_turns is not None:
+            self._max_turns = max(1, int(max_turns))
+        if char_budget is not None:
+            self._char_budget = max(200, int(char_budget))
+
     # ------------------------------------------------------------------ 窗口
     def window(self, turns: list[MemoryTurn]) -> list[MemoryTurn]:
         """取最近若干轮，按字数预算裁剪。
@@ -130,7 +150,9 @@ class ConversationMemory:
         # 「那饮食呢」「用药呢」这类极短追问
         return cleaned.endswith("呢") and len(cleaned) <= 20
 
-    def standalone(self, text: str, turns: list[MemoryTurn]) -> str:
+    def standalone(
+        self, text: str, turns: list[MemoryTurn], *, anchor: str | None = None
+    ) -> str:
         """把追问补成能独立成立的问题。
 
         补的是**主题句**，不是全部历史：检索和实体识别只需要知道「在说哪个对象」，
@@ -138,27 +160,58 @@ class ConversationMemory:
 
         找不到可用的主题句（历史里全是「那呢」这种）就原样返回，
         让管道按开放式问题处理——总比硬拼一句错的好。
+
+        这里用 force=True：needs_context 已经确认它是追问（带「那 / 它 / 呢」），
+        此时不能再因为句子里出现「孕妇 + 能吃 X」就当成新主题——
+        「那孕妇能吃盐吗」的对象是上一轮的高血压，「盐」只是被问的东西。
+
+        anchor 由上层给定（见 ChatTurn._topic_anchor）：它能用实体词典判断
+        「哪一句历史问话真的点了名」。不传时退回纯规则找主题句，供单测与
+        不接实体词典的调用方使用。
         """
         cleaned = (text or "").strip()
         if not cleaned or not turns or not self.needs_context(cleaned):
             return cleaned
-        return self.anchored(cleaned, turns)
+        return self.anchored(cleaned, turns, force=True, anchor=anchor)
 
-    def anchored(self, text: str, turns: list[MemoryTurn]) -> str:
+    def anchored(
+        self,
+        text: str,
+        turns: list[MemoryTurn],
+        *,
+        force: bool = False,
+        anchor: str | None = None,
+    ) -> str:
         """无条件补上上一轮的主题（standalone 的强制版）。
 
         有些追问不带「那 / 它 / 呢」这类标记——「孕妇能吃吗」「有什么副作用」，
         规则判断不出来。这类句子只能由上层按「它自己点不出对象」来触发，
         见 ChatTurn._question。
+
+        但「人群 + 对象」都点明了的句子（「孕妇能吃杏仁吗」）不是追问，
+        而是带着人群限定的新主题。拼上一轮疾病会把两者错误绑定，
+        所以这类句子一律不补锚点。
+
+        force=True 表示「上层已经确认这句话自己点不出对象」——
+        「那孕妇能吃盐吗」有人群也有「能吃盐」，但图谱里没有「盐」，
+        它仍然是追问。此时必须补上锚点，否则上文就丢了。
+
+        anchor 显式传入时（哪怕是空串）就完全按它来，不再自己翻历史：
+        「哪一句才是这一轮的上下文主题」需要实体词典才能判断，而那是
+        调用方（ChatTurn）才知道的能力。空串表示「历史里没有可承接的对象」，
+        此时原样返回，不要把一句同样点不出对象的问话当成主题拼上去。
         """
         cleaned = (text or "").strip()
         if not cleaned or not turns:
             return cleaned
 
-        anchor = self._anchor(turns)
-        if not anchor:
+        if not force and is_population_self_contained(cleaned):
             return cleaned
-        return f"{anchor}{ANCHOR_SEPARATOR}{cleaned}"
+
+        topic = self._anchor(turns) if anchor is None else anchor
+        if not topic:
+            return cleaned
+        return join_anchor(topic, cleaned)
 
     def as_pairs(self, turns: list[MemoryTurn]) -> tuple[tuple[str, str], ...]:
         """给生成器用的历史对。已按窗口裁过。"""

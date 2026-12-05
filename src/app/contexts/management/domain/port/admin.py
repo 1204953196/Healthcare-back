@@ -23,6 +23,39 @@ class AdminRepository(Protocol):
     def touch_login(self, admin_id: str, logged_in_at: datetime) -> None:
         ...
 
+    # 用户管理：列表分页 / 关键词模糊查询 / 功能权限维护
+    def list(
+        self,
+        keyword: str = "",
+        is_active: bool | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[Admin]:
+        ...
+
+    def count(
+        self,
+        keyword: str = "",
+        is_active: bool | None = None,
+    ) -> int:
+        ...
+
+    def count_active_with_permission(self, permission: str) -> int:
+        """启用且拥有指定功能权限的账号数（含历史 admin 的全量语义）。"""
+        ...
+
+    def update(
+        self,
+        admin_id: str,
+        display_name: str,
+        permissions: tuple[str, ...],
+        is_active: bool,
+    ) -> None:
+        ...
+
+    def delete(self, admin_id: str) -> None:
+        ...
+
 
 class AdminSessionRepository(Protocol):
     def create(self, session: AdminSession) -> None:

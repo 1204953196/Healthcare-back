@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from datetime import datetime
@@ -23,6 +24,12 @@ from pymysql.cursors import DictCursor
 
 from app.config import PROJECT_ROOT, build_settings
 from app.contexts.consultation.domain.model.conversation import make_title
+from app.contexts.management.domain.service.permissions import (
+    LEGACY_ROLE_ADMIN,
+    LEGACY_ROLE_MAINTAINER,
+    PERMISSION_KEYS,
+    ROLE_MANAGER,
+)
 from app.shared.logging import setup_logging
 
 logger = logging.getLogger(__name__)
@@ -40,11 +47,38 @@ MIGRATION_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("conversation_id", "VARCHAR(64) NULL COMMENT '所属会话，老数据为空' AFTER `answer_id`"),
         ("turn_index", "INT NOT NULL DEFAULT 0 COMMENT '会话内序号，从 1 开始' AFTER `conversation_id`"),
         ("interrupted", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '流式中断的半截回答' AFTER `turn_index`"),
+        # 管理端「问答排查」需要看到当轮检索轨迹与接地校验结论，不能只靠日志。
+        ("rag_trace_json", "JSON NULL COMMENT '检索执行轨迹' AFTER `evidence_json`"),
+        ("evidence_total", "INT NULL COMMENT '知识图谱真实命中总数（依据可能被截断）' AFTER `evidence_json`"),
+        ("grounding_json", "JSON NULL COMMENT '接地校验结论' AFTER `rag_trace_json`"),
+        ("used_model", "TINYINT(1) NOT NULL DEFAULT 0 COMMENT '正文是否由模型生成' AFTER `interrupted`"),
+    ],
+    # 老库只有 filename/size/chunks/index_version，补齐文献元数据列。
+    # 全部给默认值，存量行升级后仍可正常列出。
+    "management_documents": [
+        ("doc_id", "VARCHAR(64) NOT NULL DEFAULT '' COMMENT '文献标识，与向量库一致' AFTER `filename`"),
+        ("title", "VARCHAR(512) NOT NULL DEFAULT '' COMMENT '文献标题' AFTER `doc_id`"),
+        ("authors", "VARCHAR(1024) NOT NULL DEFAULT '' COMMENT '作者' AFTER `title`"),
+        ("publish_year", "SMALLINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '发表年份' AFTER `authors`"),
+        ("abstract", "TEXT NULL COMMENT '摘要' AFTER `publish_year`"),
+        ("doi", "VARCHAR(128) NOT NULL DEFAULT '' COMMENT 'DOI' AFTER `abstract`"),
+        ("content_hash", "CHAR(64) NOT NULL DEFAULT '' COMMENT '文件 SHA256' AFTER `doi`"),
+        ("status", "VARCHAR(16) NOT NULL DEFAULT 'active' COMMENT '状态' AFTER `index_version`"),
+    ],
+    # 用户管理：老库的账号没有 permissions_json，补成 NULL（等价于空权限）。
+    "management_admins": [
+        ("permissions_json", "JSON NULL COMMENT '功能权限键数组' AFTER `role`"),
     ],
 }
 
 MIGRATION_INDEXES: list[tuple[str, str, str]] = [
     ("qa_answer_records", "idx_conversation", "(`conversation_id`, `turn_index`)"),
+    # 管理端列表：分页排序键与高频过滤条件补齐索引（新库由 schema.sql 直接建好）。
+    ("management_node_changes", "idx_node_updated", "(`updated_at`, `change_id`)"),
+    ("management_relation_changes", "idx_relation_updated", "(`updated_at`, `change_id`)"),
+    ("management_documents", "idx_doc_status_filename", "(`status`, `filename`)"),
+    ("management_documents", "idx_doc_status_year", "(`status`, `publish_year`, `filename`)"),
+    ("management_admins", "idx_admin_role_active", "(`role`, `is_active`)"),
 ]
 
 REQUIRED_TABLES = (
@@ -53,7 +87,11 @@ REQUIRED_TABLES = (
     "management_admins",
     "management_admin_sessions",
     "management_knowledge_changes",
+    "management_node_changes",
+    "management_relation_changes",
     "management_documents",
+    "management_document_chunks",
+    "management_index_versions",
     "management_config_overrides",
     "management_audit_logs",
 )
@@ -101,6 +139,73 @@ def _adopt_legacy_rows(cursor, database: str) -> int:
     return len(rows)
 
 
+def _migrate_knowledge_modules(cursor, database: str) -> tuple[int, int]:
+    """把旧合并变更单拆成节点/关系两张表。INSERT IGNORE 保证可重复执行。"""
+    cursor.execute(f"SELECT * FROM `{database}`.`management_knowledge_changes`")
+    rows = cursor.fetchall()
+    node_count = 0
+    relation_count = 0
+
+    for row in rows:
+        change_id = row["change_id"]
+        try:
+            payload = json.loads(row.get("payload_json") or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        properties = payload.get("properties") or {}
+        if not isinstance(properties, dict):
+            properties = {}
+
+        cursor.execute(
+            f"INSERT IGNORE INTO `{database}`.`management_node_changes` "
+            "(change_id, label, name, properties_json, status, review_note, created_by, "
+            "published_at, created_at, updated_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                change_id,
+                row["label"],
+                row["name"],
+                json.dumps({"properties": properties}, ensure_ascii=False),
+                row["status"],
+                row.get("review_note") or "",
+                row.get("created_by") or "admin",
+                row.get("published_at"),
+                row["created_at"],
+                row["updated_at"],
+            ),
+        )
+        node_count += cursor.rowcount
+
+        for index, relation in enumerate(payload.get("relations") or [], start=1):
+            if not isinstance(relation, dict):
+                continue
+            cursor.execute(
+                f"INSERT IGNORE INTO `{database}`.`management_relation_changes` "
+                "(change_id, source_label, source_name, relation_type, target_label, target_name, "
+                "status, review_note, created_by, published_at, created_at, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (
+                    f"{change_id}-r{index}"[:64],
+                    row["label"],
+                    row["name"],
+                    str(relation.get("type") or ""),
+                    str(relation.get("target_label") or ""),
+                    str(relation.get("target_name") or ""),
+                    row["status"],
+                    row.get("review_note") or "",
+                    row.get("created_by") or "admin",
+                    row.get("published_at"),
+                    row["created_at"],
+                    row["updated_at"],
+                ),
+            )
+            relation_count += cursor.rowcount
+
+    return node_count, relation_count
+
+
 def _has_column(cursor, database: str, table: str, column: str) -> bool:
     cursor.execute(
         "SELECT 1 FROM information_schema.COLUMNS "
@@ -134,6 +239,28 @@ def _migrate(cursor, database: str) -> None:
         logger.info("补索引：%s.%s", table, index)
         cursor.execute(f"ALTER TABLE `{database}`.`{table}` ADD KEY `{index}` {columns}")
 
+
+
+def _migrate_unified_manager_role(cursor, database: str) -> int:
+    """把历史的 admin / maintainer 双角色统一为 manager。
+
+    旧模型里 admin 隐含全部权限；统一后权限必须显式保存，因此对历史 admin
+    无条件写入全量权限（不只是空权限的行）。历史 maintainer 保留原有权限集合。
+    重复执行安全：角色更新完成后，权限补全条件不再命中。
+    """
+    all_permissions = json.dumps(list(PERMISSION_KEYS), ensure_ascii=False)
+    cursor.execute(
+        f"UPDATE `{database}`.`management_admins` SET permissions_json = %s "
+        "WHERE role = %s",
+        (all_permissions, LEGACY_ROLE_ADMIN),
+    )
+    changed = cursor.rowcount
+    cursor.execute(
+        f"UPDATE `{database}`.`management_admins` SET role = %s "
+        "WHERE role IN (%s, %s)",
+        (ROLE_MANAGER, LEGACY_ROLE_ADMIN, LEGACY_ROLE_MAINTAINER),
+    )
+    return changed + cursor.rowcount
 
 
 def _statements() -> list[str]:
@@ -186,10 +313,25 @@ def main() -> int:
             # 老库升级：CREATE TABLE IF NOT EXISTS 不会给已有的表补列
             _migrate(cursor, config.database)
 
-            # 老记录也要能在新界面里翻到，否则改造之日就是历史丢失之日
+            # 管理端统一角色：admin / maintainer -> manager（权限显式化）
+            unified = _migrate_unified_manager_role(cursor, config.database)
+            if unified:
+                logger.info("管理端角色已统一为 manager，处理账号变更 %s 条", unified)
+
+            # 老记录也要能在新界面里翻到，否则改造之日就是历史丢失那天
             adopted = _adopt_legacy_rows(cursor, config.database)
             if adopted:
                 logger.info("存量记录已接入会话：%s 条", adopted)
+
+            knowledge_nodes, knowledge_relations = _migrate_knowledge_modules(
+                cursor, config.database
+            )
+            if knowledge_nodes or knowledge_relations:
+                logger.info(
+                    "存量知识已拆分：节点 %s 条，关系 %s 条",
+                    knowledge_nodes,
+                    knowledge_relations,
+                )
 
             # 建完立刻验一遍，避免「执行没报错但对象不存在」
             cursor.execute(f"SHOW TABLES FROM `{config.database}`")

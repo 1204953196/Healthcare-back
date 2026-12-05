@@ -37,12 +37,32 @@ class ListConversations:
         self,
         limit: int = DEFAULT_LIMIT,
         operator: str = "",
+        keyword: str = "",
+        offset: int = 0,
     ) -> list[Conversation]:
         safe_limit = max(1, min(limit, MAX_LIMIT))
-        return self._repository.list_recent(
-            limit=safe_limit,
-            operator=(operator or "").strip(),
-        )
+        try:
+            return self._repository.list_recent(
+                limit=safe_limit,
+                operator=(operator or "").strip(),
+                keyword=(keyword or "").strip(),
+                offset=max(0, int(offset)),
+            )
+        except TypeError:
+            # 只实现旧接口的测试替身 / 自定义仓储：退化为原有语义。
+            items = self._repository.list_recent(
+                limit=safe_limit, operator=(operator or "").strip()
+            )
+            return items[max(0, int(offset)):max(0, int(offset)) + safe_limit]
+
+    def count(self, operator: str = "", keyword: str = "") -> int:
+        counter = getattr(self._repository, "count_recent", None)
+        if counter is None:
+            return 0
+        try:
+            return int(counter(operator=(operator or "").strip(), keyword=(keyword or "").strip()))
+        except TypeError:
+            return 0
 
 
 class GetConversation:

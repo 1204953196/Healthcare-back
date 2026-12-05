@@ -48,6 +48,16 @@ class InMemoryAnswerCache:
         self._store: dict[str, _Entry] = {}
         self._lock = threading.Lock()
 
+    def configure(self, *, ttl_seconds: int | None = None, max_entries: int | None = None) -> None:
+        """管理端修改缓存参数后立即生效；调用方负责清空旧缓存。"""
+        if ttl_seconds is not None:
+            self._ttl = max(1, int(ttl_seconds))
+        if max_entries is not None:
+            with self._lock:
+                self._max_entries = max(1, int(max_entries))
+                while len(self._store) > self._max_entries:
+                    self._store.pop(next(iter(self._store)))
+
     def check(self) -> DependencyStatus:
         """健康检查：进程内缓存恒可用，明确写出「无外部依赖」。"""
         return DependencyStatus(self.name, True, "进程内缓存，无外部依赖")

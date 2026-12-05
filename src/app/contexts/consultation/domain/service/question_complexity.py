@@ -17,6 +17,7 @@ from __future__ import annotations
 from enum import Enum
 
 from app.contexts.consultation.domain.model.interpretation import Interpretation
+from app.contexts.consultation.domain.model.qa_type import QaType
 
 
 class Complexity(str, Enum):
@@ -73,6 +74,17 @@ class ComplexityJudge:
         if not interpretation.is_actionable:
             # 没认出实体，图谱无从下手，只能交给文献
             return Complexity.OPEN
+
+        # 处理建议是「图谱答一半、文献补一半」：可能疾病与就诊科室在图谱里，
+        # 护理/缓解建议只在文献里。所以固定按复杂问题处理，不能因为
+        # 问题里没有「护理」这类词就跳过检索——「怎么办」本身就在问这个。
+        if interpretation.qa_type is QaType.SYMPTOM_ADVICE:
+            return Complexity.COMPLEX
+
+        # 一句话问了两件事：只要其中一件在问答类型表里，另一件就一定有落空的风险，
+        # 不能因为「没有副作用这类词」就判简单——那会把文献补充这条路也关掉。
+        if interpretation.is_compound:
+            return Complexity.COMPLEX
 
         if any(word in text for word in EXPLANATORY_KEYWORDS):
             return Complexity.COMPLEX

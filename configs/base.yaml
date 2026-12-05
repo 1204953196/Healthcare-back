@@ -2,7 +2,7 @@
 # 约定：密码、密钥一律不写在这里，通过环境变量提供（见 .env.example）。
 
 app:
-  name: 杏林大健康 AI 问答系统
+  name: 素.问 AI 问答系统
   version: 0.1.0
   api_prefix: /v1
 
@@ -37,10 +37,15 @@ cache:
   max_entries: 512
 
 rag:
+  # PDF 源目录。默认仍是项目下的 docs/；目录被移走时用环境变量
+  # LITERATURE_SOURCE_DIR 覆盖，向量库与文献名称表都不依赖 docs/ 是否存在。
+  source_dir: ./docs
   # 本地权重（开发机下载 bge-m3 太慢，先用中文小模型跑通链路）。
   # 换模型要重新 `python -m app.ingest`，维度不同索引不兼容。
   embedding_model: models/bge-small-zh-v1.5
-  milvus_uri: ./milvus_literature.db
+  # 向量库文件名带 v3：旧库由「未清洗切片」构建，规则升级后重建为 v3。
+  # 换库/换模型/换清洗规则都要重新 `python -m app.ingest`。
+  milvus_uri: ./milvus_literature_v3.db
   collection: medical_literature
   # 索引清单：记录模型、切片参数、文档集合与版本指纹。
   # 换索引后缓存会自动失效，靠的就是这里存下的 version
@@ -56,9 +61,10 @@ rag:
   candidates: 12
   top_k: 4
   # 相似度下限。中文文本的余弦相似度普遍偏高（实测无关片段也能到 0.45），
-  # 所以这个值只能靠实测调：语料换了、模型换了都要重新标定。
-  # 调低 → 多给凑数片段；调高 → 该给的也挡掉。
-  min_score: 0.55
+  # 但 0.60 是业务硬下限：余弦相似度低于 60% 的文献不进答案，
+  # 检索器里有 MIN_COSINE_SIMILARITY 兜底，这里调低不会生效。
+  # 调高 → 收得更紧；语料换了、模型换了都要重新标定。
+  min_score: 0.60
   # 凑数的下限：比最高分低出这个幅度的片段直接丢掉，避免用低分结果填满条数
   score_margin: 0.10
   # 词法命中在排序里的权重。dense 模式下参与融合排序；hybrid 模式下只作同分微调
@@ -85,11 +91,12 @@ rag:
   # RRF 已实现、可通过环境变量切换，但本语料实测全面落后，故保留为备选而非默认。
   fusion: weighted
   rrf_k: 60
-  # 稀疏名额：top_k 里保底留给「BM25 独有命中」的槽位，这些块不受 dense 余弦
-  # 门槛约束。评测里 1 个最优；调到 2~3 会挤掉本来正确的 dense 块。
+  # 稀疏名额：top_k 里保底留给「BM25 独有命中」的槽位。
+  # 保底块同样要过 60% 余弦硬门槛，评测里 1 个最优；
+  # 调到 2~3 会挤掉本来正确的 dense 块。
   sparse_reserve: 1
-  # 保底块的余弦下限。0 = 不额外设限；实测 0.30 / 0.42 与 0 等价。
-  sparse_min_score: 0.0
+  # 保底块的余弦下限，不能低于 0.60 的业务硬门槛，只能再往上加严。
+  sparse_min_score: 0.60
   # BM25 单路先召回多少候选，融合后再按门槛 + top_k 收敛。
   # 实测 12 是甜点：8 略降、20 持平、30 反而把 R@4 拉回 0.880。
   sparse_candidates: 12
@@ -103,8 +110,28 @@ rag:
   max_chunks_per_doc: 2
 
   # —— 策略 ——
-  # 每次提问都检索（RAG 主链路）。false = 退回「图谱答全就不检索」的旧策略
-  always_retrieve: true
+  # 是否每次提问都检索。false = 简单问题（图谱已答全时）跳过检索，直接作答；
+  # 复杂问题与开放问题仍会检索。TC-030 的预期行为依赖这里为 false。
+  always_retrieve: false
+
+  # —— 知识图谱召回（第二路召回，与向量召回并行）——
+  # 图谱精确查询之外，再从问题实体出发召回一小片子图并按意图打分。
+  # 它补的是「用户说人话、图谱只认标准名」的缺口，不替代精确查询。
+  graph_recall_enabled: true
+  # 最多链接几个实体当种子；太多会把多个主题的子图混在一起
+  graph_recall_max_entities: 3
+  # 每类关系最多取几个邻居，防止热门疾病挂上千个药时刷屏
+  graph_recall_per_relation: 4
+  # 单次召回最多保留多少条事实（按相关性截断）
+  graph_recall_max_items: 8
+  # 精确查询已有答案时，最多再补几条召回事实
+  graph_recall_supplement_limit: 6
+  # 意图不匹配的关系会被打低分，低于此值直接丢掉
+  graph_recall_min_score: 0.55
+  # 子图跳数：1 = 直接邻居；2 = 关系路径最多扩到两跳。
+  # 邻居召回始终只取一跳，避免热门实体把整张图拖进来
+  graph_recall_hops: 2
+
   # 图谱 + 文献混合作答时的门槛，比 min_score 更严。
   # 理由：混合作答是「锦上添花」，图谱已经答了主要部分；
   # 文献只要不够贴题，就该干脆不加，而不是给一条勉强沾边的内容当补充
@@ -129,3 +156,13 @@ chat:
   history_turns: 6
   # 历史的总字数上限，超出从最旧一轮开始丢。历史只用于消歧，不是事实来源
   history_char_budget: 1200
+
+# 访问控制与限流（TC-069 / P1-5）。令牌值属于凭据，只能由 .env 提供。
+security:
+  # 咨询侧（会话 / 问答）是否要求 X-Consult-Token；公网部署时置为 true
+  consult_require_auth: false
+  # 会话 / 问答接口按客户端 IP 的每分钟请求上限；0 关闭
+  consult_rate_limit_per_minute: 120
+  # 登录失败频控：窗口内允许的尝试次数与窗口秒数（成功登录后清零）
+  login_max_failures: 5
+  login_window_seconds: 60

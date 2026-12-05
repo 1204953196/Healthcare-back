@@ -3,7 +3,7 @@
 用法（先执行 python -m app.initdb）：
 
     $env:PYTHONPATH = "src"
-    python -m app.create_admin --username admin --display-name "系统管理员"
+    python -m app.create_admin --username admin --display-name "管理人员"
     python -m app.create_admin --username audit_user --reset-password
 
 密码只在终端交互输入，不写命令行参数、不写配置文件、不进日志。
@@ -19,6 +19,7 @@ from app.contexts.consultation.infrastructure.mysql_client import MySQLClient
 from app.contexts.management.application.auth import CreateAdmin, ResetAdminPassword
 from app.contexts.management.domain.port.admin import AdminRepository
 from app.contexts.management.domain.service.password import validate_username
+from app.contexts.management.domain.service.permissions import PERMISSION_KEYS
 from app.contexts.management.infrastructure.admin_repository_mysql import (
     MySQLAdminRepository,
     MySQLAdminSessionRepository,
@@ -40,7 +41,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="创建或重置管理人员账号")
     parser.add_argument("--username", required=True, help="登录用户名，3~64 位")
     parser.add_argument("--display-name", default="", help="界面展示名，默认同用户名")
-    parser.add_argument("--role", default="admin", help="角色，当前只有 admin")
+    parser.add_argument(
+        "--permissions",
+        default="",
+        help="功能权限键，逗号分隔；不填默认全部权限",
+    )
     parser.add_argument("--reset-password", action="store_true", help="重置已有账号密码")
     args = parser.parse_args()
 
@@ -67,10 +72,16 @@ def main() -> int:
             print(f"已重置 {admin.username} 的密码，该账号的旧会话已全部失效。")
             return 0
 
+        permissions = [
+            item.strip() for item in args.permissions.split(",") if item.strip()
+        ] or list(PERMISSION_KEYS)
         admin = CreateAdmin(admins, audit).execute(
-            username, password, display_name=args.display_name, role=args.role
+            username,
+            password,
+            display_name=args.display_name,
+            permissions=permissions,
         )
-        print(f"已创建管理员：{admin.username}（{admin.display_name}）")
+        print(f"已创建管理人员：{admin.username}（{admin.display_name}）")
         return 0
     except (ValueError, AdminAccountExistsError, AdminLoginFailedError) as exc:
         message = exc.user_message if isinstance(exc, AdminLoginFailedError) else str(exc)

@@ -39,7 +39,9 @@ class ErrorResponse(BaseModel):
 # 问答
 # --------------------------------------------------------------------------- #
 class AskRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=500, description="咨询人员输入的自然语言问题")
+    # 刻意不加 min_length：空串要落到领域层，由 Question 统一给出「请输入问题」的
+    # 人话提示；加在这里会被 FastAPI 拦成 422「请求参数格式不正确」，与需求不符。
+    question: str = Field(max_length=500, description="咨询人员输入的自然语言问题")
     operator: str = Field(default="", max_length=64, description="提问的咨询人员，当前版本可留空")
 
 
@@ -93,6 +95,18 @@ class RetrievalInfo(BaseModel):
     sparse_reserved: int = Field(default=0, description="本次实际用掉的 BM25 独有命中保底名额")
     graph_count: int = Field(default=0, description="进入回答上下文的图谱依据条数")
     literature_count: int = Field(default=0, description="进入回答上下文的 PDF 文献依据条数")
+    # —— 知识图谱召回（第二路召回）——
+    graph_recall: bool = Field(default=False, description="本次是否执行了图谱召回")
+    graph_recall_candidates: int = Field(default=0, description="图谱召回的候选事实数")
+    graph_recall_kept: int = Field(default=0, description="图谱召回实际进入上下文的条数")
+    graph_entities: list[str] = Field(default_factory=list, description="本轮链接到的图谱实体")
+    graph_recall_mode: str = Field(default="", description="subgraph / path / subgraph+path / none")
+    graph_recall_reason: str = Field(default="", description="未召回或降级的原因")
+    graph_recall_ms: int = Field(default=0, description="图谱召回耗时（毫秒）")
+    graph_degraded: bool = Field(default=False, description="图谱召回是否降级（失败但未中断问答）")
+    # —— 多步编排 ——
+    multi_step: bool = Field(default=False, description="是否在第一次查询后基于其结果发起了第二次查询")
+    multi_step_plan: str = Field(default="", description="多步计划的人类可读描述")
 
 
 class GroundingInfo(BaseModel):
@@ -103,6 +117,7 @@ class GroundingInfo(BaseModel):
     invalid: list[int] = Field(default_factory=list, description="越界/编造的引用编号")
     unsupported_numbers: list[str] = Field(default_factory=list, description="依据中找不到的数值")
     overlap: float = Field(default=0.0, description="回答与上下文的字面重合度")
+    checked: bool = Field(default=True, description="依据校验是否完整执行；false 表示校验未完成")
 
 
 class AskResponse(BaseModel):
@@ -117,6 +132,13 @@ class AskResponse(BaseModel):
     )
     notice: str = Field(default="", description="给咨询人员看的提示，例如「依据不足，请核实」")
     evidence: list[EvidenceItem] = Field(default_factory=list, description="回答所依据的事实")
+    evidence_total: int = Field(
+        default=0,
+        description="知识图谱真实命中总数；大于 len(evidence) 表示依据被截断",
+    )
+    evidence_truncated: bool = Field(
+        default=False, description="依据是否被截断（前端据此显示「查看更多」）"
+    )
     citations: list[CitationItem] = Field(
         default_factory=list, description="正文引用编号到依据的映射"
     )
@@ -148,6 +170,8 @@ class TurnItem(BaseModel):
     reliability: Literal["supported", "partial", "insufficient"]
     notice: str = ""
     evidence: list[EvidenceItem] = Field(default_factory=list)
+    evidence_total: int = 0
+    evidence_truncated: bool = False
     citations: list[CitationItem] = Field(default_factory=list)
     retrieval: RetrievalInfo = Field(default_factory=RetrievalInfo)
     grounding: GroundingInfo | None = None
@@ -155,6 +179,16 @@ class TurnItem(BaseModel):
     needs_human_check: bool = False
     interrupted: bool = Field(default=False, description="是否为流式中断留下的半截回答")
     created_at: datetime
+
+
+class AnswerEvidencePage(BaseModel):
+    """一条回答被截断的依据翻页结果，供前端「查看更多」。"""
+
+    answer_id: str
+    total: int = Field(description="知识图谱真实命中总数，与 items 条数无关")
+    offset: int = Field(description="本页起点，从 0 开始")
+    limit: int = Field(description="本页最多返回条数")
+    items: list[EvidenceItem] = Field(default_factory=list)
 
 
 class ConversationSummary(BaseModel):
@@ -186,5 +220,6 @@ class RenameConversationRequest(BaseModel):
 
 
 class SendMessageRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=500, description="本轮问题，可以是「那孕妇能吃吗」这类追问")
+    # 同上：空串交回领域层，流式链路会把它作为 error 事件返回，而不是 422 通用提示。
+    question: str = Field(max_length=500, description="本轮问题，可以是「那孕妇能吃吗」这类追问")
     operator: str = Field(default="", max_length=64)
